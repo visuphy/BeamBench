@@ -5,35 +5,45 @@
 
 // ribbon.js — gaussian beam ribbon mesh
 import * as THREE from 'three';
+import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
+
+const MAX_FLOAT32 = 3.4028234663852886e38;
 
 // Build a colored, cylindrical ribbon from centerline samples
 export function buildRibbon(points, dirs, widths, amps, beamWidthScale=120, baseColor=0x58a6ff, radialSegments=16){
-  if(points.length<2) return null;
+  if (points.length < 2 || !amps.some(amp => amp > 0)) return null;
 
   const scale = beamWidthScale;
   
-  // Pre-calculate all the circular cross-section vertices (rings)
+  // Pre-calculate the transverse cross-section vertices.
   const rings = [];
   for(let i=0; i<points.length; i++){
     const currentRing = [];
     const p = points[i];
     const d = dirs[i].clone().normalize();
-    const radius = Math.max(1e-6, widths[i]) * scale;
+    const width = widths[i];
+    let xAxis, yAxis;
+    if (typeof width === 'number') {
+      const radius = Math.max(1e-6, width);
+      xAxis = new THREE.Vector3(-d.z, 0, d.x).normalize().multiplyScalar(radius);
+      yAxis = new THREE.Vector3().crossVectors(d, xAxis);
+    } else {
+      const { u, v } = buildTransverseBasis(d, width.up);
+      const { xx, xy, yy } = width;
+      // The positive square root maps the unit circle to the intensity ellipse.
+      const root = Math.sqrt(Math.max(0, xx * yy - xy * xy));
+      const factor = 1 / (Math.sqrt(xx + yy + 2 * root) || 1);
+      xAxis = v.clone().multiplyScalar((xx + root) * factor).addScaledVector(u, xy * factor);
+      yAxis = u.clone().multiplyScalar((yy + root) * factor).addScaledVector(v, xy * factor);
+    }
 
-    // Create a stable orthonormal basis (local coordinate system)
-    // u is the "right" vector, kept on the XZ plane for stability.
-    const u = new THREE.Vector3(-d.z, 0, d.x).normalize();
-    // v is the "up" vector, orthogonal to both direction and u.
-    const v = d.clone().cross(u).normalize();
-
-    // Generate vertices for the circular ring
+    // Sample the circular or elliptical ring.
     for(let j=0; j<radialSegments; j++){
       const angle = (j / radialSegments) * 2 * Math.PI;
       const cosAngle = Math.cos(angle);
       const sinAngle = Math.sin(angle);
 
-      const offset = u.clone().multiplyScalar(cosAngle).add(v.clone().multiplyScalar(sinAngle));
-      const vertex = p.clone().add(offset.multiplyScalar(radius));
+      const vertex = p.clone().addScaledVector(xAxis, cosAngle * scale).addScaledVector(yAxis, sinAngle * scale);
       currentRing.push(vertex);
     }
     rings.push(currentRing);
@@ -44,8 +54,8 @@ export function buildRibbon(points, dirs, widths, amps, beamWidthScale=120, base
   const verts = [], cols = [];
   const pushTri = (pA, pB, pC, aA, aB, aC) => {
     verts.push(pA.x,pA.y,pA.z, pB.x,pB.y,pB.z, pC.x,pC.y,pC.z);
-    // Gaussian falloff for color brightness
-    const b = a => 0.06 + 0.94*(a*a);
+    // Vertex colors use Float32 buffers even when simulated intensities are larger.
+    const b = a => 0.06 + 0.94 * Math.min(a*a, MAX_FLOAT32);
     const bA=b(aA), bB=b(aB), bC=b(aC);
     cols.push(base.r*bA, base.g*bA, base.b*bA,
               base.r*bB, base.g*bB, base.b*bB,
@@ -58,6 +68,7 @@ export function buildRibbon(points, dirs, widths, amps, beamWidthScale=120, base
     const ring1 = rings[i+1];
     const amp0 = amps[i];
     const amp1 = amps[i+1];
+    if (amp0 === 0 && amp1 === 0) continue;
 
     for(let j=0; j<radialSegments; j++){
       // Get the 4 vertices that form the quad face on the cylinder's side

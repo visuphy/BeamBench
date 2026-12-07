@@ -40,15 +40,38 @@ export function init(context) {
             try {
                 const state = JSON.parse(e.target.result);
                 restoreState(state);
-                pushHistory(); // Make the loaded state an undoable step
+                // Make the loaded state an undoable step. restoreState keeps its guard up for a moment,
+                // which made pushHistory() a no-op here, so later edits could not be undone back to the file.
+                recordHistory();
+                notify('ok', `Loaded ${file.name}`);
             } catch (error) {
-                alert('Error loading file. Make sure it is a valid setup JSON file.');
+                notify('error', 'Could not load that file. Make sure it is a BeamBench setup (.json).');
                 console.error(error);
             }
         };
         reader.readAsText(file);
         fileInput.value = ''; // Reset input so the same file can be loaded again
     });
+}
+
+/** Reports a message through the app's notifier, falling back to alert() for errors. */
+function notify(tone, message) {
+    if (_context.notify) _context.notify(tone, message);
+    else if (tone === 'error') alert(message);
+}
+
+function historyChanged() {
+    _context.onHistoryChange?.();
+}
+
+/** True when there is an earlier state to return to. */
+export function canUndo() {
+    return historyIndex > 0;
+}
+
+/** True when there is an undone state to re-apply. */
+export function canRedo() {
+    return historyIndex < history.length - 1;
 }
 
 /**
@@ -89,6 +112,7 @@ function captureState() {
     _context.sources.forEach(src => {
         state.sources.push({
             props: JSON.parse(JSON.stringify(src.props)),
+            lastEdited: src.lastEdited,
             position: src.group.position.toArray(),
             quaternion: src.group.quaternion.toArray(),
             scale: src.group.scale.toArray()
@@ -146,6 +170,7 @@ function restoreState(state) {
         });
         newSource.group.quaternion.fromArray(sState.quaternion);
         Object.assign(newSource.props, sState.props);
+        newSource.lastEdited = sState.lastEdited;
         if (sState.scale) newSource.group.scale.fromArray(sState.scale);
         _context.syncSourceW0ZR(newSource);
     });
@@ -157,6 +182,7 @@ function restoreState(state) {
             if (newEl.type === 'grating') {
                 newEl.props.visibleOrders = eState.props.visibleOrders || {};
             }
+            _context.copySubstrateProps?.(newEl, eState.props);
             const newPos = new THREE.Vector3().fromArray(eState.position);
             _context.addElement(newEl, newPos);
             newEl.mesh.quaternion.fromArray(eState.quaternion);
@@ -173,6 +199,7 @@ function restoreState(state) {
             if (newEl.type === 'thickLens' && typeof _context.refreshThickLensVisual === 'function') {
                 _context.refreshThickLensVisual(newEl);
             }
+            _context.refreshSubstrate?.(newEl);
         }
     });
 
@@ -192,16 +219,9 @@ function restoreState(state) {
         _context.Ruler.updateRuler();
     }
 
-    // Final updates
-    _context.elements.forEach(el => {
-        const label = el.mesh.children.find(child => child.isSprite);
-        if(label) label.visible = _context.params.showLabels;
-        _context.GizmoUI.correctLabelScale(el.mesh, _context.params.labelFontSize);
-    });
-
-    _context.tcontrols.detach();
+    _context.refreshLabels();
+    _context.clearSelection();
     _context.doRecompute();
-    _context.refreshSelectedUI();
 
     setTimeout(() => { isRestoringState = false; }, 50);
 }
@@ -211,7 +231,11 @@ function restoreState(state) {
  */
 export function pushHistory() {
     if (isRestoringState) return;
+    recordHistory();
+}
 
+// Records unconditionally. Used right after loading a file, while the restore guard is still up.
+function recordHistory() {
     if (historyIndex < history.length - 1) {
         history.splice(historyIndex + 1);
     }
@@ -224,6 +248,16 @@ export function pushHistory() {
     }
 
     historyIndex = history.length - 1;
+    historyChanged();
+}
+
+/**
+ * Discards the undo history and records the current scene as the new baseline.
+ */
+export function resetHistory() {
+    history.length = 0;
+    historyIndex = -1;
+    pushHistory();
 }
 
 /**
@@ -233,6 +267,7 @@ export function undo() {
     if (historyIndex > 0) {
         historyIndex--;
         restoreState(history[historyIndex]);
+        historyChanged();
     }
 }
 
@@ -243,6 +278,7 @@ export function redo() {
     if (historyIndex < history.length - 1) {
         historyIndex++;
         restoreState(history[historyIndex]);
+        historyChanged();
     }
 }
 

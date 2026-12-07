@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-// gizmo-ui.js — Manages TransformControls and the associated bottom HUD.
+// gizmo-ui.js — Manages TransformControls and the transform dock (mode switcher + numeric fields).
 import * as THREE from 'three';
-import { TransformControls } from 'three/addons/controls/TransformControls.js?v=1.0.15';
+import { TransformControls } from 'three/addons/controls/TransformControls.js?v=1.1.0';
+import { icon } from './ui-icons.js?v=1.1.0';
+import { evaluateExpression, makeStepper } from './ui-kit.js?v=1.1.0';
 
 let currentGizmoMode = 'translate'; // 'translate', 'rotate', or 'scale'
 let gizmoControlsUI = null;
@@ -50,269 +52,171 @@ export function correctLabelScale(scaledObject, globalFontSize = 1.0) {
 }
 
 /**
- * Sets up and injects the HTML and CSS for the gizmo control UI.
- * This should be called once on initialization.
+ * Builds the transform dock: mode switcher plus numeric fields for the active mode.
+ * Styles live in beambench.html. Element ids are stable and read by main.js.
  * @param {function} recomputeFn - The main recompute function to call on changes.
  * @param {function} pushHistoryFn - The function to call to save an undo state.
- * @param {function} refreshSelectedUIFn - The function to refresh the main GUI panel.
+ * @param {function} refreshSelectedUIFn - The function to refresh the inspector.
+ * @param {function} applyDirectTransformFn - Applies a typed transform to the selection.
  */
 function setupGizmoUI(recomputeFn, pushHistoryFn, refreshSelectedUIFn, applyDirectTransformFn) {
     _applyDirectTransformFn = applyDirectTransformFn;
-    // Inject CSS for the buttons and input fields
-    const styles = `
-        #gizmo-controls {
-            position: absolute;
-            bottom: 20px;
-            left: 50%;
-            transform: translateX(-50%);
-            display: none; /* Initially hidden */
-            gap: 10px;
-            background: rgba(40, 40, 40, 0.7);
-            padding: 8px;
-            border-radius: 8px;
-            z-index: 100;
-            flex-direction: column;
-            align-items: center;
-        }
-        .gizmo-btn-container {
-            display: flex;
-            gap: 10px;
-        }
-        .gizmo-btn {
-            background-color: #333;
-            color: #eee;
-            border: 1px solid #555;
-            padding: 8px 16px;
-            border-radius: 5px;
-            cursor: pointer;
-            font-family: sans-serif;
-            font-size: 14px;
-        }
-        .gizmo-btn.active {
-            background-color: #5a5a5a;
-            border-color: #888;
-            color: white;
-        }
-        .gizmo-input-container {
-            display: flex;
-            gap: 15px;
-            padding-top: 8px;
-            align-items: center;
-        }
-        .gizmo-input-group {
-            display: flex;
-            align-items: center;
-            gap: 5px;
-        }
-        .gizmo-input-group label {
-            color: #ccc;
-            font-family: sans-serif;
-            font-size: 12px;
-        }
-        .gizmo-input-group input {
-            width: 60px;
-            background: #222;
-            border: 1px solid #555;
-            color: #eee;
-            border-radius: 3px;
-            padding: 4px;
-            font-family: monospace;
-            text-align: right;
-        }
-    `;
-    const styleSheet = document.createElement("style");
-    styleSheet.innerText = styles;
-    document.head.appendChild(styleSheet);
 
-    // Create HTML elements
     const container = document.createElement('div');
     container.id = 'gizmo-controls';
+    container.className = 'bb-glass';
+    container.setAttribute('role', 'toolbar');
+    container.setAttribute('aria-label', 'Transform selection');
     gizmoControlsUI = container;
 
-    const buttonContainer = document.createElement('div');
-    buttonContainer.className = 'gizmo-btn-container';
+    // --- Mode switcher ---
+    const modes = document.createElement('div');
+    modes.className = 'gizmo-modes gizmo-btn-container';
+    const modeButton = (mode, label, iconName, key) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.id = `gizmo-btn-${mode}`;
+        button.className = `gizmo-btn${mode === currentGizmoMode ? ' active' : ''}`;
+        button.title = `${label} (${key})`;
+        button.setAttribute('aria-pressed', String(mode === currentGizmoMode));
+        button.innerHTML = `${icon(iconName, { size: 16 })}<span class="gm-label">${label}</span><kbd>${key}</kbd>`;
+        button.onclick = () => setGizmoMode(mode);
+        modes.append(button);
+    };
+    modeButton('translate', 'Move', 'move', 'W');
+    modeButton('rotate', 'Rotate', 'rotate', 'E');
+    modeButton('scale', 'Resize', 'resize', 'R');
+    container.append(modes);
 
-    const translateBtn = document.createElement('button');
-    translateBtn.id = 'gizmo-btn-translate';
-    translateBtn.className = 'gizmo-btn active';
-    translateBtn.innerText = 'Translate';
-    translateBtn.onclick = () => setGizmoMode('translate');
-
-    const rotateBtn = document.createElement('button');
-    rotateBtn.id = 'gizmo-btn-rotate';
-    rotateBtn.className = 'gizmo-btn';
-    rotateBtn.innerText = 'Rotate';
-    rotateBtn.onclick = () => setGizmoMode('rotate');
-    
-    const scaleBtn = document.createElement('button');
-    scaleBtn.id = 'gizmo-btn-scale';
-    scaleBtn.className = 'gizmo-btn';
-    scaleBtn.innerText = 'Resize';
-    scaleBtn.onclick = () => setGizmoMode('scale');
-
-    buttonContainer.appendChild(translateBtn);
-    buttonContainer.appendChild(rotateBtn);
-    buttonContainer.appendChild(scaleBtn);
-    container.appendChild(buttonContainer);
-
-    // --- Translate Inputs ---
-    const translateInputs = document.createElement('div');
-    translateInputs.id = 'gizmo-translate-inputs';
-    translateInputs.className = 'gizmo-input-container';
-    ['X', 'Y', 'Z'].forEach(axis => {
+    // --- Numeric field factory ---
+    const fmt = v => String(Number(v.toFixed(6)));
+    const field = ({ id, badge, axis, unit, unitId, labelId, title, step, min, onCommit }) => {
         const group = document.createElement('div');
         group.className = 'gizmo-input-group';
-        const label = document.createElement('label');
-        label.innerText = `${axis} (mm)`;
+        const wrap = document.createElement('label');
+        wrap.className = `bb-field gizmo-field bb-axis--${axis}`;
+        wrap.title = title;
+        const badgeEl = document.createElement('span');
+        badgeEl.className = 'bb-axis-badge';
+        if (labelId) badgeEl.id = labelId;
+        badgeEl.textContent = badge;
         const input = document.createElement('input');
-        input.id = `gizmo-pos-${axis.toLowerCase()}`;
-        input.type = 'number';
-        input.step = 0.1;
-        input.onchange = () => {
-            const val = parseFloat(input.value) / 1000;
-            if (!Number.isFinite(val)) return;
+        input.id = id;
+        input.className = 'bb-input';
+        input.type = 'text';
+        input.inputMode = 'decimal';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.setAttribute('aria-label', title);
+        const unitEl = document.createElement('span');
+        unitEl.className = 'bb-unit';
+        if (unitId) unitEl.id = unitId;
+        unitEl.textContent = unit;
+        const commit = (value, record = true) => {
+            wrap.classList.remove('is-invalid');
+            onCommit(value, record);
+        };
+
+        // Up/down arrows: each step moves the selection live; one undo step is recorded per press.
+        let stepped = false;
+        const stepper = makeStepper((direction, multiplier) => {
+            const current = evaluateExpression(input.value) ?? 0;
+            const next = Number((current + direction * step * multiplier).toPrecision(12));
+            if (min !== undefined && next < min) return false;
+            input.value = fmt(next);
+            commit(next, false);
+            stepped = true;
+            return true;
+        }, () => {
+            if (stepped) pushHistoryFn();
+            stepped = false;
+        });
+        wrap.append(badgeEl, input, unitEl, stepper);
+        group.append(wrap);
+        input.addEventListener('focus', () => input.select());
+        input.addEventListener('blur', () => wrap.classList.remove('is-invalid'));
+        input.addEventListener('change', () => {
+            const value = evaluateExpression(input.value);
+            if (value === null) { wrap.classList.add('is-invalid'); return; }
+            commit(value);
+        });
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter') { event.preventDefault(); input.blur(); return; }
+            if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+            event.preventDefault();
+            const current = evaluateExpression(input.value) ?? 0;
+            const delta = step * (event.shiftKey ? 10 : event.altKey ? 0.1 : 1) * (event.key === 'ArrowUp' ? 1 : -1);
+            const next = Number((current + delta).toPrecision(12));
+            if (min !== undefined && next < min) return;
+            input.value = fmt(next);
+            commit(next);
+            input.select();
+        });
+        return group;
+    };
+
+    const inputRow = (id, ...groups) => {
+        const row = document.createElement('div');
+        row.id = id;
+        row.className = 'gizmo-input-container';
+        row.append(...groups);
+        container.append(row);
+        return row;
+    };
+
+    // --- Translate ---
+    inputRow('gizmo-translate-inputs', ...['x', 'y', 'z'].map(axis => field({
+        id: `gizmo-pos-${axis}`, badge: axis.toUpperCase(), axis, unit: 'mm', step: 1,
+        title: `${axis.toUpperCase()} position (mm)`,
+        onCommit: (value, record) => {
+            const val = value / 1000;
             if (_applyDirectTransformFn) {
-                _applyDirectTransformFn({ kind: 'translate', axis: axis.toLowerCase(), value: val });
+                _applyDirectTransformFn({ kind: 'translate', axis, value: val, record });
             } else {
                 const selObj = tcontrols.main.object; if (!selObj) return;
-                selObj.position[axis.toLowerCase()] = val;
-                recomputeFn(); pushHistoryFn();
+                selObj.position[axis] = val;
+                recomputeFn(); if (record) pushHistoryFn();
             }
-        };
-        group.appendChild(label);
-        group.appendChild(input);
-        translateInputs.appendChild(group);
-    });
-    container.appendChild(translateInputs);
+        }
+    })));
 
-    // --- Rotate Inputs ---
-    const rotateInputs = document.createElement('div');
-    rotateInputs.id = 'gizmo-rotate-inputs';
-    rotateInputs.className = 'gizmo-input-container';
-    
-    // Yaw
-    const yawGroup = document.createElement('div');
-    yawGroup.className = 'gizmo-input-group';
-    const yawLabel = document.createElement('label');
-    yawLabel.innerText = 'Yaw (deg)';
-    const yawInput = document.createElement('input');
-    yawInput.id = 'gizmo-rot-yaw';
-    yawInput.type = 'number';
-    yawInput.step = 1;
-    yawInput.onchange = () => {
-        const val = parseFloat(yawInput.value);
-        if (!Number.isFinite(val)) return;
+    // --- Rotate ---
+    const rotate = (axisName, eulerKey) => (value, record) => {
         if (_applyDirectTransformFn) {
-            _applyDirectTransformFn({ kind: 'rotate', axis: 'yaw', value: val });
+            _applyDirectTransformFn({ kind: 'rotate', axis: axisName, value, record });
         } else {
             const selObj = tcontrols.main.object; if (!selObj) return;
             const e = new THREE.Euler().setFromQuaternion(selObj.quaternion, 'YXZ');
-            e.y = THREE.MathUtils.degToRad(val);
+            e[eulerKey] = THREE.MathUtils.degToRad(value);
             selObj.setRotationFromEuler(e);
-            recomputeFn(); pushHistoryFn();
+            recomputeFn(); if (record) pushHistoryFn();
         }
     };
-    yawGroup.appendChild(yawLabel);
-    yawGroup.appendChild(yawInput);
-    rotateInputs.appendChild(yawGroup);
+    inputRow('gizmo-rotate-inputs',
+        field({ id: 'gizmo-rot-yaw', badge: 'Yaw', axis: 'yaw', unit: '°', step: 1, title: 'Yaw: rotation about the vertical axis (deg)', onCommit: rotate('yaw', 'y') }),
+        field({ id: 'gizmo-rot-tilt', badge: 'Tilt', axis: 'tilt', unit: '°', step: 1, title: 'Tilt: rotation about the local X axis (deg)', onCommit: rotate('tilt', 'x') })
+    );
 
-    // Tilt
-    const tiltGroup = document.createElement('div');
-    tiltGroup.className = 'gizmo-input-group';
-    const tiltLabel = document.createElement('label');
-    tiltLabel.innerText = 'Tilt (deg)';
-    const tiltInput = document.createElement('input');
-    tiltInput.id = 'gizmo-rot-tilt';
-    tiltInput.type = 'number';
-    tiltInput.step = 1;
-    tiltInput.onchange = () => {
-        const val = parseFloat(tiltInput.value);
-        if (!Number.isFinite(val)) return;
-        if (_applyDirectTransformFn) {
-            _applyDirectTransformFn({ kind: 'rotate', axis: 'tilt', value: val });
-        } else {
-            const selObj = tcontrols.main.object; if (!selObj) return;
-            const e = new THREE.Euler().setFromQuaternion(selObj.quaternion, 'YXZ');
-            e.x = THREE.MathUtils.degToRad(val);
-            selObj.setRotationFromEuler(e);
-            recomputeFn(); pushHistoryFn();
-        }
-    };
-    tiltGroup.appendChild(tiltLabel);
-    tiltGroup.appendChild(tiltInput);
-    rotateInputs.appendChild(tiltGroup);
-    
-    container.appendChild(rotateInputs);
-
-    // --- Scale Inputs ---
-    const scaleInputs = document.createElement('div');
-    scaleInputs.id = 'gizmo-scale-inputs';
-    scaleInputs.className = 'gizmo-input-container';
-
-    // Width
-    const widthGroup = document.createElement('div');
-    widthGroup.className = 'gizmo-input-group';
-    const widthLabel = document.createElement('label');
-    widthLabel.id = 'gizmo-scale-width-label';
-    widthLabel.innerText = 'Width (mm)';
-    const widthInput = document.createElement('input');
-    widthInput.id = 'gizmo-scale-width';
-    widthInput.type = 'number';
-    widthInput.step = 0.1;
-    widthInput.onchange = () => {
-        const val = parseFloat(widthInput.value);
-        if (!Number.isFinite(val) || val <= 0) return;
+    // --- Scale ---
+    const resize = (axis, dimension) => (value, record) => {
+        if (!Number.isFinite(value) || value <= 0) return;
         const selObj = tcontrols.main.object;
         if (!selObj) return;
-        const baseWidth = selObj.geometry?.parameters?.width;
-        const newScale = baseWidth ? (val / 1000) / baseWidth : val;
-
+        const base = selObj.geometry?.parameters?.[dimension];
+        const newScale = base ? (value / 1000) / base : value;
         if (_applyDirectTransformFn) {
-            _applyDirectTransformFn({ kind: 'scale', axis: 'x', value: newScale });
+            _applyDirectTransformFn({ kind: 'scale', axis, value: newScale, record });
         } else {
-            selObj.scale.x = newScale;
+            selObj.scale[axis] = newScale;
             correctLabelScale(selObj);
-            recomputeFn(); pushHistoryFn();
+            recomputeFn(); if (record) pushHistoryFn();
         }
     };
-    widthGroup.appendChild(widthLabel);
-    widthGroup.appendChild(widthInput);
-    scaleInputs.appendChild(widthGroup);
-
-    // Height
-    const heightGroup = document.createElement('div');
-    heightGroup.className = 'gizmo-input-group';
-    const heightLabel = document.createElement('label');
-    heightLabel.id = 'gizmo-scale-height-label';
-    heightLabel.innerText = 'Height (mm)';
-    const heightInput = document.createElement('input');
-    heightInput.id = 'gizmo-scale-height';
-    heightInput.type = 'number';
-    heightInput.step = 0.1;
-    heightInput.onchange = () => {
-        const val = parseFloat(heightInput.value);
-        if (!Number.isFinite(val) || val <= 0) return;
-        const selObj = tcontrols.main.object;
-        if (!selObj) return;
-        const baseHeight = selObj.geometry?.parameters?.height;
-        const newScale = baseHeight ? (val / 1000) / baseHeight : val;
-
-        if (_applyDirectTransformFn) {
-            _applyDirectTransformFn({ kind: 'scale', axis: 'y', value: newScale });
-        } else {
-            selObj.scale.y = newScale;
-            correctLabelScale(selObj);
-            recomputeFn(); pushHistoryFn();
-        }
-    };
-    heightGroup.appendChild(heightLabel);
-    heightGroup.appendChild(heightInput);
-    scaleInputs.appendChild(heightGroup);
-
-    // Reset Size Button
     const resetSizeBtn = document.createElement('button');
-    resetSizeBtn.className = 'gizmo-btn';
-    resetSizeBtn.innerText = 'Reset Size';
+    resetSizeBtn.type = 'button';
+    resetSizeBtn.className = 'bb-btn gizmo-reset';
+    resetSizeBtn.title = 'Restore the default size';
+    resetSizeBtn.innerHTML = `${icon('reset', { size: 15 })}<span>Reset</span>`;
     resetSizeBtn.onclick = () => {
         if (_applyDirectTransformFn) {
             _applyDirectTransformFn({ kind: 'scaleReset' });
@@ -325,8 +229,12 @@ function setupGizmoUI(recomputeFn, pushHistoryFn, refreshSelectedUIFn, applyDire
             }
         }
     };
-    scaleInputs.appendChild(resetSizeBtn);
-    container.appendChild(scaleInputs);
+    inputRow('gizmo-scale-inputs',
+        field({ id: 'gizmo-scale-width', badge: 'W', axis: 'w', unit: 'mm', unitId: 'gizmo-scale-width-unit', labelId: 'gizmo-scale-width-label', step: 0.1, min: 0.1, title: 'Width', onCommit: resize('x', 'width') }),
+        field({ id: 'gizmo-scale-height', badge: 'H', axis: 'h', unit: 'mm', unitId: 'gizmo-scale-height-unit', labelId: 'gizmo-scale-height-label', step: 0.1, min: 0.1, title: 'Height', onCommit: resize('y', 'height') }),
+        resetSizeBtn
+    );
+
     document.body.appendChild(container);
 }
 
@@ -378,9 +286,11 @@ export function setGizmoMode(mode) {
     if (mode === currentGizmoMode) return;
     currentGizmoMode = mode;
     
-    document.getElementById('gizmo-btn-translate').classList.toggle('active', mode === 'translate');
-    document.getElementById('gizmo-btn-rotate').classList.toggle('active', mode === 'rotate');
-    document.getElementById('gizmo-btn-scale').classList.toggle('active', mode === 'scale');
+    for (const name of ['translate', 'rotate', 'scale']) {
+        const button = document.getElementById(`gizmo-btn-${name}`);
+        button.classList.toggle('active', mode === name);
+        button.setAttribute('aria-pressed', String(mode === name));
+    }
 
     updateGizmoState();
 }

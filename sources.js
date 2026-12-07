@@ -5,10 +5,12 @@
 
 // sources.js - Manages source creation, visuals, state sync, and source UI
 import * as THREE from 'three';
+import { updateObjectLabel } from './elements.js?v=1.1.0';
+import { parseJonesComponent } from './optics.js?v=1.1.0';
 
 // Module-level context, initialized from main.js
 let scene, selectable, tcontrols;
-let doRecompute, refreshAfterRecompute, State;
+let doRecompute, refreshAfterRecompute, applyLabelAppearance, State;
 
 // Internal state
 const sources = [];
@@ -23,6 +25,7 @@ function init(context) {
     tcontrols = context.tcontrols;
     doRecompute = context.doRecompute;
     refreshAfterRecompute = context.refreshAfterRecompute;
+    applyLabelAppearance = context.applyLabelAppearance;
     State = context.State;
 }
 
@@ -30,6 +33,7 @@ function _sanitizeSourceProps(src) {
     const p = src.props || (src.props = {});
 
     p.beamMode = (p.beamMode === 'rays') ? 'rays' : 'gaussian';
+    p.label = String(p.label ?? '');
 
     p.wavelength_nm = Number.isFinite(Number(p.wavelength_nm)) ? Number(p.wavelength_nm) : 632.8;
     if (p.wavelength_nm <= 0) p.wavelength_nm = 632.8;
@@ -37,11 +41,20 @@ function _sanitizeSourceProps(src) {
     p.specSamples = Math.max(1, Math.floor(Number(p.specSamples ?? 9)));
     p.forward_cm = Math.max(0, Number(p.forward_cm ?? 100));
     p.backward_cm = Math.max(0, Number(p.backward_cm ?? 0));
-    p.intensity_rel = Math.max(0, Number(p.intensity_rel ?? 1.0));
+    const intensity = Number(p.intensity_rel ?? 1);
+    p.intensity_rel = Number.isFinite(intensity) ? Math.max(0, intensity) : 1;
 
     p.waist_w0_um = Math.max(1, Number(p.waist_w0_um ?? 200));
     p.rayleigh_mm = Math.max(1e-9, Number(p.rayleigh_mm ?? 0));
     p.M2 = Math.max(1.0, Number(p.M2 ?? 1.0));
+
+    // Astigmatic Gaussian: independent horizontal / vertical waists and waist positions (mm in front of the source).
+    const finite = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
+    p.astigmatic = !!p.astigmatic;
+    p.waistH_um = Math.max(1, finite(p.waistH_um, p.waist_w0_um));
+    p.waistV_um = Math.max(1, finite(p.waistV_um, p.waist_w0_um));
+    p.waistOffsetH_mm = finite(p.waistOffsetH_mm, 0);
+    p.waistOffsetV_mm = finite(p.waistOffsetV_mm, 0);
 
     p.rays_aperture_radius_mm = Math.max(0, Number(p.rays_aperture_radius_mm ?? 1.0));
     p.rays_spacing_um = Math.max(1, Number(p.rays_spacing_um ?? 600));
@@ -90,6 +103,10 @@ function refreshSourceVisual(src) {
     const diskRadiusM = Math.max(1e-7, Number(src.props.rays_aperture_radius_mm) * 1e-3);
     const scale = diskRadiusM / DISK_BASE_RADIUS_M;
     src.disk.scale.set(scale, scale, 1);
+
+    const customLabel = src.props.label;
+    const text = customLabel.trim() ? customLabel : (isRays ? 'Rays Beam' : 'Gaussian Beam');
+    if (updateObjectLabel(src.group, text)) applyLabelAppearance?.(src.group);
 }
 
 function _countDiskRays(apertureRadiusM, spacingM) {
@@ -113,7 +130,7 @@ function getDerivedRayCount(src) {
     return _countDiskRays(r, s);
 }
 
-function addSource({ position = new THREE.Vector3(0, 0, -0.04), yawRad = 0, mode = 'gaussian' } = {}) {
+function addSource({ position = new THREE.Vector3(0, 0, -0.04), yawRad = 0, mode = 'gaussian', recordHistory = true } = {}) {
     const group = new THREE.Group();
     group.position.copy(position);
     group.rotation.set(0, yawRad, 0);
@@ -143,6 +160,7 @@ function addSource({ position = new THREE.Vector3(0, 0, -0.04), yawRad = 0, mode
 
     const props = {
         beamMode: (mode === 'rays') ? 'rays' : 'gaussian',
+        label: '',
         wavelength_nm: 632.8,
         bandwidth_nm: 0,
         specSamples: 9,
@@ -155,6 +173,11 @@ function addSource({ position = new THREE.Vector3(0, 0, -0.04), yawRad = 0, mode
         rays_aperture_radius_mm: 1.0,
         rays_spacing_um: 600,
         rays_radius_um: 50,
+        astigmatic: false,
+        waistH_um: 200,
+        waistV_um: 200,
+        waistOffsetH_mm: 0,
+        waistOffsetV_mm: 0,
         polPreset: "Linear X",
         customPolEx: "1+0i",
         customPolEy: "0+0i"
@@ -166,7 +189,7 @@ function addSource({ position = new THREE.Vector3(0, 0, -0.04), yawRad = 0, mode
     tcontrols.attach(group);
     doRecompute();
     refreshAfterRecompute();
-    if (!State.isRestoring()) State.pushHistory();
+    if (recordHistory && !State.isRestoring()) State.pushHistory();
     return src;
 }
 
@@ -178,7 +201,8 @@ function removeSourceByGroup(group) {
     if (si >= 0) selectable.splice(si, 1);
     scene.remove(s.group);
     s.group.traverse(obj => {
-        obj.geometry?.dispose?.();
+        if (obj.isSprite) obj.material.map?.dispose();
+        else obj.geometry?.dispose?.();
         obj.material?.dispose?.();
     });
     sources.splice(i, 1);
@@ -203,7 +227,7 @@ function syncSourceW0ZR(src) {
     refreshSourceVisual(src);
 }
 
-function buildSourceUI(elFolder, src, live, ui) {
+function buildSourceUI(root, src, live, ui) {
     _sanitizeSourceProps(src);
     refreshSourceVisual(src);
 
@@ -214,6 +238,11 @@ function buildSourceUI(elFolder, src, live, ui) {
     ui.waist_w0_um = src.props.waist_w0_um;
     ui.rayleigh_mm = src.props.rayleigh_mm;
     ui.M2 = src.props.M2 ?? 1.0;
+    ui.astigmatic = !!src.props.astigmatic;
+    ui.waistH_um = src.props.waistH_um;
+    ui.waistV_um = src.props.waistV_um;
+    ui.waistOffsetH_mm = src.props.waistOffsetH_mm;
+    ui.waistOffsetV_mm = src.props.waistOffsetV_mm;
     ui.forward_cm = src.props.forward_cm;
     ui.backward_cm = src.props.backward_cm;
     ui.intensity_rel = src.props.intensity_rel;
@@ -224,23 +253,18 @@ function buildSourceUI(elFolder, src, live, ui) {
     ui.customPolEx = src.props.customPolEx;
     ui.customPolEy = src.props.customPolEy;
 
-    const setCtrlVisible = (ctrl, visible) => {
-        const row = ctrl?.domElement?.closest?.(".controller");
-        if (row) row.style.display = visible ? "" : "none";
-    };
-    const setCtrlEnabled = (ctrl, enabled) => {
-        const row = ctrl?.domElement?.closest?.(".controller");
-        if (row) {
-            row.style.opacity = enabled ? "1.0" : "0.5";
-            row.style.pointerEvents = enabled ? "auto" : "none";
-        }
-    };
+    const profile = root.addFolder('Beam profile');
+    const spectrum = root.addFolder('Spectrum');
+    const power = root.addFolder('Power & path');
+    const polarization = root.addFolder('Polarization');
 
     let w0Ctrl, zrCtrl;
-    const gaussianCtrls = [];
+    const gaussianCtrls = [];   // every Gaussian-only row
+    const roundCtrls = [];      // circular beam: w0 <-> zR
+    const astigCtrls = [];      // astigmatic beam: per-axis rows
     const raysCtrls = [];
 
-    const beamModeCtrl = elFolder.add(ui, "beam_model", ["Gaussian", "Rays"]).name("Beam Model")
+    const beamModeCtrl = profile.add(ui, "beam_model", ["Gaussian", "Rays"]).name("Beam model")
         .onChange(v => {
             src.props.beamMode = (v === "Rays") ? "rays" : "gaussian";
             syncSourceW0ZR(src);
@@ -261,8 +285,28 @@ function buildSourceUI(elFolder, src, live, ui) {
             State.pushHistory();
         });
 
+    const astigCtrl = profile.add(ui, "astigmatic").name("Astigmatic")
+        .hint('Separate horizontal and vertical waists')
+        .onChange(v => {
+            const p = src.props;
+            p.astigmatic = !!v;
+            // Start from the current circular beam unless per-axis values were already set.
+            if (p.astigmatic && p.waistH_um === p.waistV_um && !p.waistOffsetH_mm && !p.waistOffsetV_mm) {
+                p.waistH_um = p.waistV_um = p.waist_w0_um;
+                ui.waistH_um = ui.waistV_um = p.waist_w0_um;
+                astigCtrls.forEach(ctrl => ctrl.updateDisplay());
+            }
+            refreshAstigDerived();
+            syncModelRows();
+            doRecompute();
+            refreshAfterRecompute();
+            State.pushHistory();
+        });
+    astigCtrl.title('An elliptical or astigmatic beam, e.g. a diode laser: each transverse axis has its own waist size and position.');
+    gaussianCtrls.push(astigCtrl);
+
     w0Ctrl = live(
-        elFolder.add(ui, "waist_w0_um", 1, 20000, 1).name("Waist w0 (um)"),
+        profile.add(ui, "waist_w0_um", 1, 20000, 1).name("Waist w₀ (µm)"),
         v => {
             src.lastEdited = 'w0';
             src.props.waist_w0_um = Number(v);
@@ -273,9 +317,10 @@ function buildSourceUI(elFolder, src, live, ui) {
         }
     );
     gaussianCtrls.push(w0Ctrl);
+    roundCtrls.push(w0Ctrl);
 
     zrCtrl = live(
-        elFolder.add(ui, "rayleigh_mm", 1, 200000, 1).name("Rayleigh zR (mm)"),
+        profile.add(ui, "rayleigh_mm", 1, 200000, 1).name("Rayleigh range (mm)"),
         v => {
             src.lastEdited = 'zR';
             src.props.rayleigh_mm = Number(v);
@@ -286,9 +331,45 @@ function buildSourceUI(elFolder, src, live, ui) {
         }
     );
     gaussianCtrls.push(zrCtrl);
+    roundCtrls.push(zrCtrl);
+
+    // Per-axis rows (astigmatic mode). Axis H lies in the source's horizontal plane, V along its up direction.
+    const astigRow = (key, min, max, step, label, apply, title) => {
+        const ctrl = live(profile.add(ui, key, min, max, step).name(label), v => {
+            apply(Number(v));
+            refreshAstigDerived();
+            doRecompute();
+        });
+        if (title) ctrl.title(title);
+        gaussianCtrls.push(ctrl);
+        astigCtrls.push(ctrl);
+        return ctrl;
+    };
+    astigRow('waistH_um', 1, 20000, 1, 'Horizontal waist w₀ (µm)', v => { src.props.waistH_um = Math.max(1, v); });
+    astigRow('waistV_um', 1, 20000, 1, 'Vertical waist w₀ (µm)', v => { src.props.waistV_um = Math.max(1, v); });
+    const positionTitle = 'Waist location along the beam, measured from the source. Positive is in front of the source.';
+    astigRow('waistOffsetH_mm', -1000, 1000, 0.1, 'Horizontal waist position (mm)', v => { src.props.waistOffsetH_mm = v; }, positionTitle);
+    astigRow('waistOffsetV_mm', -1000, 1000, 0.1, 'Vertical waist position (mm)', v => { src.props.waistOffsetV_mm = v; }, positionTitle);
+
+    const astigDerived = { zRH: 0, zRV: 0 };
+    for (const [key, label] of [['zRH', 'Horizontal Rayleigh range (mm)'], ['zRV', 'Vertical Rayleigh range (mm)']]) {
+        const ctrl = profile.add(astigDerived, key).name(label).readonly();
+        ctrl.title('π·w₀² / (λ·M²) for this axis');
+        gaussianCtrls.push(ctrl);
+        astigCtrls.push(ctrl);
+    }
+    function refreshAstigDerived() {
+        const p = src.props;
+        const lambda = Math.max(1e-12, Number(p.wavelength_nm) * 1e-9);
+        const m2 = Math.max(1, Number(p.M2) || 1);
+        const zR = waistUm => (Math.PI * (waistUm * 1e-6) ** 2 / lambda / m2) * 1e3;
+        astigDerived.zRH = Number(zR(p.waistH_um).toPrecision(6));
+        astigDerived.zRV = Number(zR(p.waistV_um).toPrecision(6));
+        astigCtrls.forEach(ctrl => ctrl.updateDisplay());
+    }
 
     const m2Ctrl = live(
-        elFolder.add(ui, "M2", 1, 10, 0.01).name("Beam Quality M2"),
+        profile.add(ui, "M2", 1, 10, 0.01).name("Beam quality M²"),
         v => {
             src.props.M2 = Math.max(1, Number(v));
             syncSourceW0ZR(src);
@@ -299,17 +380,52 @@ function buildSourceUI(elFolder, src, live, ui) {
                 ui.waist_w0_um = src.props.waist_w0_um;
                 w0Ctrl?.updateDisplay();
             }
+            refreshAstigDerived();
             doRecompute();
         }
     );
     gaussianCtrls.push(m2Ctrl);
 
-    const intensityCtrl = live(
-        elFolder.add(ui, "intensity_rel", 0, 5, 0.01).name("Intensity (x)"),
-        v => { src.props.intensity_rel = Math.max(0, Number(v)); doRecompute(); }
+    const raysApertureCtrl = live(
+        profile.add(ui, "rays_aperture_radius_mm", 0, 200, 0.01).name("Aperture radius (mm)"),
+        v => {
+            src.props.rays_aperture_radius_mm = Math.max(0, Number(v));
+            refreshSourceVisual(src);
+            refreshDerivedRays();
+            doRecompute();
+        }
     );
+    raysCtrls.push(raysApertureCtrl);
 
-    elFolder.add(ui, "wavelength_nm").name("Wavelength (nm)")
+    const raysSpacingCtrl = live(
+        profile.add(ui, "rays_spacing_um", 1, 5000, 1).name("Ray spacing (µm)"),
+        v => {
+            src.props.rays_spacing_um = Math.max(1, Number(v));
+            refreshDerivedRays();
+            doRecompute();
+        }
+    );
+    raysCtrls.push(raysSpacingCtrl);
+
+    const raysRadiusCtrl = live(
+        profile.add(ui, "rays_radius_um", 1, 1000, 1).name("Ray radius (µm)"),
+        v => {
+            src.props.rays_radius_um = Math.max(1, Number(v));
+            doRecompute();
+        }
+    );
+    raysCtrls.push(raysRadiusCtrl);
+
+    const derivedObj = { rays_count: getDerivedRayCount(src) };
+    const derivedCtrl = profile.add(derivedObj, "rays_count").name("Ray count").readonly();
+    raysCtrls.push(derivedCtrl);
+
+    function refreshDerivedRays() {
+        derivedObj.rays_count = getDerivedRayCount(src);
+        derivedCtrl.updateDisplay();
+    }
+
+    spectrum.add(ui, "wavelength_nm").name("Center wavelength (nm)")
         .onFinishChange(v => {
             const n = Number(v);
             if (!Number.isFinite(n)) return;
@@ -325,74 +441,42 @@ function buildSourceUI(elFolder, src, live, ui) {
         });
 
     const bandwidthCtrl = live(
-        elFolder.add(ui, "bandwidth_nm", 0, 2000, 1).name("Bandwidth (nm)"),
+        spectrum.add(ui, "bandwidth_nm", 0, 2000, 1).name("Bandwidth (nm)"),
         v => { src.props.bandwidth_nm = Math.max(0, Number(v)); doRecompute(); }
     );
     const specSamplesCtrl = live(
-        elFolder.add(ui, "specSamples", 1, 31, 1).name("Spectral Samples"),
+        spectrum.add(ui, "specSamples", 1, 31, 1).name("Spectral samples"),
         v => { src.props.specSamples = Math.max(1, Math.floor(Number(v))); doRecompute(); }
     );
+
+    const intensityCtrl = live(
+        power.add(ui, "intensity_rel").min(0),
+        v => {
+            if (!Number.isFinite(v)) {
+                ui.intensity_rel = src.props.intensity_rel;
+                return;
+            }
+            src.props.intensity_rel = v;
+            doRecompute();
+        }
+    );
     const forwardCtrl = live(
-        elFolder.add(ui, "forward_cm", 0, 2000, 10).name("Forward Path (cm)"),
+        power.add(ui, "forward_cm", 0, 2000, 10).name("Forward path (cm)"),
         v => { src.props.forward_cm = Math.max(0, Number(v)); doRecompute(); }
     );
     const backwardCtrl = live(
-        elFolder.add(ui, "backward_cm", 0, 2000, 10).name("Backward Path (cm)"),
+        power.add(ui, "backward_cm", 0, 2000, 10).name("Backward path (cm)"),
         v => { src.props.backward_cm = Math.max(0, Number(v)); doRecompute(); }
     );
 
-    const raysApertureCtrl = live(
-        elFolder.add(ui, "rays_aperture_radius_mm", 0, 200, 0.01).name("Aperture Radius (mm)"),
-        v => {
-            src.props.rays_aperture_radius_mm = Math.max(0, Number(v));
-            refreshSourceVisual(src);
-            refreshDerivedRays();
-            doRecompute();
-        }
-    );
-    raysCtrls.push(raysApertureCtrl);
-
-    const raysSpacingCtrl = live(
-        elFolder.add(ui, "rays_spacing_um", 1, 5000, 1).name("Ray Spacing (um)"),
-        v => {
-            src.props.rays_spacing_um = Math.max(1, Number(v));
-            refreshDerivedRays();
-            doRecompute();
-        }
-    );
-    raysCtrls.push(raysSpacingCtrl);
-
-    const raysRadiusCtrl = live(
-        elFolder.add(ui, "rays_radius_um", 1, 1000, 1).name("Ray Radius (um)"),
-        v => {
-            src.props.rays_radius_um = Math.max(1, Number(v));
-            doRecompute();
-        }
-    );
-    raysCtrls.push(raysRadiusCtrl);
-
-    const derivedObj = { rays_count: getDerivedRayCount(src) };
-    const derivedCtrl = elFolder.add(derivedObj, "rays_count").name("Derived Rays");
-    const derivedRow = derivedCtrl.domElement?.closest?.(".controller");
-    if (derivedRow) {
-        derivedRow.style.pointerEvents = "none";
-        derivedRow.style.opacity = "0.9";
-    }
-    raysCtrls.push(derivedCtrl);
-
-    function refreshDerivedRays() {
-        derivedObj.rays_count = getDerivedRayCount(src);
-        derivedCtrl.updateDisplay();
-    }
-
-    const polPresetCtrl = elFolder.add(ui, "polPreset", ["Linear X", "Linear Y", "+45°", "-45°", "RHC", "LHC", "Custom"]).name("Pol Preset")
+    const polPresetCtrl = polarization.add(ui, "polPreset", ["Linear X", "Linear Y", "+45°", "-45°", "RHC", "LHC", "Custom"]).name("Preset")
         .onChange(v => {
             src.props.polPreset = v;
             doRecompute();
             refreshAfterRecompute();
             syncPolRows();
         });
-    const exCtrl = elFolder.add(ui, "customPolEx").name("E_x (a+bi)")
+    const exCtrl = polarization.add(ui, "customPolEx").name("Jones Ex (a+bi)")
         .onFinishChange(v => {
             src.props.customPolEx = String(v);
             onExEyChanged();
@@ -400,7 +484,7 @@ function buildSourceUI(elFolder, src, live, ui) {
             refreshAfterRecompute();
             State.pushHistory();
         });
-    const eyCtrl = elFolder.add(ui, "customPolEy").name("E_y (a+bi)")
+    const eyCtrl = polarization.add(ui, "customPolEy").name("Jones Ey (a+bi)")
         .onFinishChange(v => {
             src.props.customPolEy = String(v);
             onExEyChanged();
@@ -411,7 +495,7 @@ function buildSourceUI(elFolder, src, live, ui) {
 
     ui.psi_deg = src.props.psi_deg ?? 0;
     ui.chi_deg = src.props.chi_deg ?? 0;
-    const psiCtrl = elFolder.add(ui, "psi_deg", -180, 180, 0.1).name("Psi (deg)")
+    const psiCtrl = polarization.add(ui, "psi_deg", -180, 180).name("Azimuth ψ (deg)")
         .onFinishChange(v => {
             src.props.psi_deg = Number(v);
             onPsiChiChanged();
@@ -419,7 +503,7 @@ function buildSourceUI(elFolder, src, live, ui) {
             refreshAfterRecompute();
             State.pushHistory();
         });
-    const chiCtrl = elFolder.add(ui, "chi_deg", -45, 45, 0.1).name("Chi (deg)")
+    const chiCtrl = polarization.add(ui, "chi_deg", -45, 45).name("Ellipticity χ (deg)")
         .onFinishChange(v => {
             src.props.chi_deg = Number(v);
             onPsiChiChanged();
@@ -428,20 +512,9 @@ function buildSourceUI(elFolder, src, live, ui) {
             State.pushHistory();
         });
 
-    function parseComplex(s) {
-        const txt = String(s || "").trim();
-        const m = txt.match(/^([+\-]?\d*\.?\d+)([+\-]\d*\.?\d+)i$/i);
-        if (m) return { re: parseFloat(m[1]), im: parseFloat(m[2]) };
-        const n = txt.match(/^([+\-]?\d*\.?\d+)$/);
-        if (n) return { re: parseFloat(n[1]), im: 0 };
-        return { re: 1, im: 0 };
-    }
-
     function formatComplex(z) {
-        const re = Math.round(z.re * 1e6) / 1e6;
-        const im = Math.round(z.im * 1e6) / 1e6;
-        const sign = im >= 0 ? "+" : "";
-        return `${re}${sign}${im}i`;
+        const sign = z.im >= 0 ? "+" : "";
+        return `${z.re}${sign}${z.im}i`;
     }
 
     function jonesToPsiChi(ex, ey) {
@@ -479,8 +552,8 @@ function buildSourceUI(elFolder, src, live, ui) {
     }
 
     function onExEyChanged() {
-        const ex = parseComplex(src.props.customPolEx);
-        const ey = parseComplex(src.props.customPolEy);
+        const ex = parseJonesComponent(src.props.customPolEx);
+        const ey = parseJonesComponent(src.props.customPolEy);
         const ang = jonesToPsiChi(ex, ey);
         src.props.psi_deg = ang.psi_deg;
         src.props.chi_deg = ang.chi_deg;
@@ -492,22 +565,26 @@ function buildSourceUI(elFolder, src, live, ui) {
 
     function syncPolRows() {
         const isCustom = (src.props.polPreset === "Custom");
-        setCtrlEnabled(psiCtrl, isCustom);
-        setCtrlEnabled(chiCtrl, isCustom);
-        setCtrlEnabled(exCtrl, isCustom);
-        setCtrlEnabled(eyCtrl, isCustom);
-        if (isCustom) onExEyChanged();
+        for (const ctrl of [psiCtrl, chiCtrl, exCtrl, eyCtrl]) ctrl.disable(!isCustom);
+        if (isCustom) {
+            const { psi_deg, chi_deg, customPolEx, customPolEy } = src.props;
+            const { ex, ey } = psiChiToJones(psi_deg, chi_deg);
+            if (formatComplex(ex) !== customPolEx || formatComplex(ey) !== customPolEy) onExEyChanged();
+        }
     }
 
     function syncModelRows() {
         const isRays = src.props.beamMode === 'rays';
-        gaussianCtrls.forEach(ctrl => setCtrlVisible(ctrl, !isRays));
-        raysCtrls.forEach(ctrl => setCtrlVisible(ctrl, isRays));
+        const astigmatic = !isRays && !!src.props.astigmatic;
+        intensityCtrl.name(isRays ? "Intensity per ray (x)" : "Intensity (x)");
+        gaussianCtrls.forEach(ctrl => ctrl.show(!isRays));
+        roundCtrls.forEach(ctrl => ctrl.show(!isRays && !astigmatic));
+        astigCtrls.forEach(ctrl => ctrl.show(astigmatic));
+        raysCtrls.forEach(ctrl => ctrl.show(isRays));
     }
 
     // keep lint-friendly references alive
     void beamModeCtrl;
-    void intensityCtrl;
     void bandwidthCtrl;
     void specSamplesCtrl;
     void forwardCtrl;
@@ -515,6 +592,7 @@ function buildSourceUI(elFolder, src, live, ui) {
     void polPresetCtrl;
 
     refreshDerivedRays();
+    refreshAstigDerived();
     syncPolRows();
     syncModelRows();
 }
