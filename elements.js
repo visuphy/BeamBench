@@ -5,8 +5,10 @@
 
 // elements.js — Three.js optics elements, labels, and helpers
 import * as THREE from 'three';
-import { Complex, Rtheta, MWaveplate, MPol } from './optics.js?v=1.0.15';
-import { buildTransverseBasis } from './beam-frame.js?v=1.0.15';
+import { Complex, Rtheta, MWaveplate, MPol, jNorm, abcd } from './optics.js?v=1.1.0';
+import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
+import { renderLabel, LABEL_ACCENTS } from './label-sprite.js?v=1.1.0';
+import { SELLMEIER_MATERIALS, CUSTOM_SELLMEIER, DEFAULT_CUSTOM_SELLMEIER } from './dispersion.js?v=1.1.0';
 
 let ELEMENT_ID = 1;
 
@@ -21,6 +23,7 @@ const matMirrorSide = new THREE.MeshStandardMaterial({ color: 0x707070, metalnes
 const matThickLensSide = new THREE.MeshStandardMaterial({ color: 0x54718a, metalness: 0.08, roughness: 0.65, side: commonSide, transparent: true, opacity: 0.65 });
 const matBS      = new THREE.MeshStandardMaterial({ color: 0xc7d6ff, metalness:0.2, roughness:0.3,  transparent:true, opacity:0.85, side: THREE.DoubleSide });
 const matBlock   = new THREE.MeshStandardMaterial({ color:0x444b5a, metalness:0.2, roughness:0.6, side: THREE.DoubleSide });
+const matIris    = new THREE.MeshStandardMaterial({ color:0x778596, metalness:0.35, roughness:0.5 });
 const matGrating = new THREE.MeshStandardMaterial({ color:0xdcc2ff, metalness:0.2, roughness:0.35, transparent:true, opacity:0.9, side: THREE.DoubleSide });
 const matMeter   = new THREE.MeshStandardMaterial({ color:0xfff3a3, metalness:0.15, roughness:0.4, transparent:true, opacity:0.95, side: THREE.DoubleSide });
 
@@ -284,8 +287,43 @@ function _buildSideWallFromMatchedSurfaces(frontGeom, backGeom){
 }
 
 
+function _raycastMirrorFront(raycaster, intersections){
+  const radius = Math.abs(this.userData.element.props.R);
+  const { min, max } = this.geometry.boundingBox;
+  const inverse = new THREE.Matrix4().copy(this.matrixWorld).invert();
+  const ray = raycaster.ray.clone().applyMatrix4(inverse);
+  const { origin, direction } = ray;
+  const z = origin.z - max.z;
+
+  // In cap coordinates the front is the upper hemisphere, with its vertex at max.z.
+  const halfB = origin.x * direction.x + origin.y * direction.y + (z + radius) * direction.z;
+  const c = origin.x * origin.x + origin.y * origin.y + z * (z + 2 * radius);
+  const discriminant = halfB * halfB - c;
+  if (!Number.isFinite(discriminant) || discriminant < 0) return;
+
+  // Use the product of the roots to keep the near intersection accurate at large radii.
+  const root = Math.sqrt(discriminant);
+  const t0 = -halfB - (halfB < 0 ? -root : root);
+  const t1 = t0 === 0 ? 0 : c / t0;
+  for (const t of [Math.min(t0, t1), Math.max(t0, t1)]) {
+    if (t < 0) continue;
+    const point = ray.at(t, new THREE.Vector3());
+    const normalZ = point.z - max.z + radius;
+    if (normalZ < 0 || point.x < min.x || point.x > max.x || point.y < min.y || point.y > max.y) continue;
+
+    const normal = new THREE.Vector3(point.x, point.y, normalZ).normalize();
+    point.applyMatrix4(this.matrixWorld);
+    const distance = raycaster.ray.origin.distanceTo(point);
+    if (distance < raycaster.near || distance > raycaster.far) continue;
+
+    intersections.push({ distance, point, object: this, face: { normal } });
+    return;
+  }
+}
+
 export function refreshMirrorVisual(el) {
     if (!el?.mesh) return;
+    refreshSubstrate(el);   // flat mirrors may carry a substrate; curved ones model their own
     const collisionMesh = el.mesh;
     const group = collisionMesh.children.find(c => c.isGroup);
     if (!group) return;
@@ -331,12 +369,14 @@ export function refreshMirrorVisual(el) {
         const back = new THREE.Mesh(new THREE.BoxGeometry(worldW, worldH, tBackFlat), matMirror);
         back.position.z = -tBackFlat * 0.5;
         back.userData.isVisualOnly = true;
+        back.userData.element = el;
         back.scale.set(invScaleX, invScaleY, invScaleZ);
         group.add(back);
         el._surfaceMeshes = []; // no special surfaces for flat mirrors
         const frontFlat = new THREE.Mesh(new THREE.BoxGeometry(worldW, worldH, tBackFlat), matMirror);
         frontFlat.position.z = tBackFlat * 0.5 + 1e-5;
         frontFlat.userData.isVisualOnly = true;
+        frontFlat.userData.element = el;
         frontFlat.scale.set(invScaleX, invScaleY, invScaleZ);
         group.add(frontFlat);
         return;
@@ -535,6 +575,7 @@ export function refreshMirrorVisual(el) {
     cap.userData.isVisualOnly = true;
     cap.userData.element = el;
     cap.userData.surfaceKind = 'front';
+    if (Math.abs(el.props.R) >= 1e-9) cap.raycast = _raycastMirrorFront;
     cap.scale.set(invScaleX, invScaleY, invScaleZ);
     group.add(cap);
 
@@ -598,8 +639,8 @@ export function refreshThickLensVisual(el) {
         el.props.thickness = DEFAULT_THICKNESS;
     }
 
-    const R1 = Number(el.props.R1);
-    const R2 = Number(el.props.R2);
+    const R1 = thickLensRadius(el, 'front');
+    const R2 = thickLensRadius(el, 'back');
 
     const finiteRadii = [R1, R2]
         .filter(r => Number.isFinite(r) && Math.abs(r) >= 1e-9)
@@ -663,23 +704,42 @@ export function refreshThickLensVisual(el) {
 
 
 
-export function makeLabel(text){
-  const c = document.createElement('canvas'); const fs=48;
-  const ctx=c.getContext('2d'); ctx.font = `Bold ${fs}px Arial`;
-  const w = Math.max(1, ctx.measureText(text).width + 20); const h = fs + 16;
-  c.width=w; c.height=h;
-  ctx.font = `Bold ${fs}px Arial`;
-  ctx.fillStyle="rgba(0, 0, 0, 0.5)";
-  ctx.fillRect(0,0,w,h);
-  ctx.fillStyle="rgba(255, 255, 255, 0.95)";
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(text, w/2, h/2);
-  const tex = new THREE.CanvasTexture(c); tex.minFilter = THREE.LinearFilter;
-  const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map:tex, depthTest:false, transparent:true }));
-  spr.scale.set(w/40000, h/40000, 1);
+function setLabelText(spr, text, accent = spr.userData.labelAccent ?? null){
+  const { texture, worldWidth, worldHeight } = renderLabel(text, { accent });
+  spr.material.map?.dispose();
+  spr.material.map = texture;
+  spr.material.needsUpdate = true;
+  spr.scale.set(worldWidth, worldHeight, 1);
+  spr.userData.labelText = text;
+  spr.userData.labelAccent = accent;
+  delete spr.userData.desiredWorldScale;
+}
+
+export function makeLabel(text, accent = null){
+  const spr = new THREE.Sprite(new THREE.SpriteMaterial({ depthTest:false, transparent:true }));
+  setLabelText(spr, text, accent);
   spr.position.set(0, 0.0025, 0.00021);
   spr.renderOrder=10;
   return spr;
+}
+
+export function updateObjectLabel(object, text){
+  const spr = object.children.find(child => child.isSprite);
+  if (!text) {
+    if (spr) {
+      spr.visible = false;
+      spr.userData.labelText = '';
+    }
+    return false;
+  }
+  if (!spr) {
+    object.add(makeLabel(text, LABEL_ACCENTS[object.userData?.element?.type] ?? null));
+    return true;
+  }
+  if (spr.userData.labelText === text) return false;
+  if (spr.userData.labelText === '') spr.visible = true;
+  setLabelText(spr, text);
+  return true;
 }
 
 export function clampToPlaneXZ(obj){
@@ -698,12 +758,12 @@ function axisAngleInUV(el, ctx, axisDeg){
   return Math.atan2(aW.dot(u), aW.dot(v));
 }
 
-function attachUGIAxis(el){
+function attachUGIAxis(el, rodStart = 0){
   const g = new THREE.Group(); g.name = 'UGI';
   // CHANGED: Increased rod radius and ball size for better visibility
   const zOff = 0.00012, stalkLen = 0.0045, extraReach = 0.0018, rodRad = 0.0001; // Was 0.00004
-  const rod = new THREE.Mesh( new THREE.CylinderGeometry(rodRad, rodRad, stalkLen, 16), new THREE.MeshStandardMaterial({ color:0xe6edf3, metalness:0.6, roughness:0.35 }) );
-  rod.rotation.z = Math.PI/2; rod.position.set(stalkLen/2, 0, zOff);
+  const rod = new THREE.Mesh( new THREE.CylinderGeometry(rodRad, rodRad, stalkLen - rodStart, 16), new THREE.MeshStandardMaterial({ color:0xe6edf3, metalness:0.6, roughness:0.35 }) );
+  rod.rotation.z = Math.PI/2; rod.position.set((stalkLen + rodStart)/2, 0, zOff);
   const ball = new THREE.Mesh( new THREE.SphereGeometry(0.0004, 24, 16), new THREE.MeshStandardMaterial({ color:0x7ee787, metalness:0.4, roughness:0.4 }) ); // Was 0.0002
   ball.position.set(stalkLen + extraReach, 0, zOff);
   const hit = new THREE.Mesh( new THREE.SphereGeometry(0.0012, 24, 16), new THREE.MeshBasicMaterial({ transparent:true, opacity:0.0, depthWrite:false }) ); // Was 0.0008
@@ -722,23 +782,45 @@ export function makeLens({f=1.0, label}={}){
   const mesh = makePanel(0.0036,0.0036, matLens);
   const el = {
     id: ELEMENT_ID++, type:"lens", mesh, props:{ f, label },
-    abcd(q){ const A=1, B=0, C=-1/this.props.f, D=1; const Aq = q.clone().mul(new Complex(A,0)); const num = Aq.add(B); const Cq = q.clone().mul(new Complex(C,0)); const den = Cq.add(D); return num.div(den); },
+    abcd(q){ return abcd(q, 1, 0, -1 / this.props.f, 1); },
     jones(j){ return j; }
   };
   mesh.userData.element = el; updateElementLabel(el); return el;
 }
 
+// Smallest |R| (m) a curved thick-lens surface may have. R = 0 is not allowed: flat surfaces use flat1/flat2.
+export const THICK_LENS_MIN_RADIUS = 1e-4;
+
+/** Radius the optics and geometry use for one thick-lens surface: Infinity when that surface is flat. */
+export function thickLensRadius(el, surface) {
+  const front = surface !== 'back';
+  if (front ? el.props.flat1 : el.props.flat2) return Infinity;
+  return Number(front ? el.props.R1 : el.props.R2);
+}
+
 export function makeThickLens({
   R1 = 0.05,
   R2 = -0.05,
+  flat1 = false,
+  flat2 = false,
   n = 1.5,
   thickness = 0.004,
   label
 } = {}) {
+  // Older setups stored a flat surface as R = 0 (or an unusable radius): convert it to the Flat option
+  // and keep a usable radius for when the surface is made curved again.
+  const surface = (R, flat, fallback) => {
+    const r = Number(R);
+    const unusable = !Number.isFinite(r) || Math.abs(r) < THICK_LENS_MIN_RADIUS;
+    return [unusable ? fallback : r, !!flat || unusable];
+  };
+  [R1, flat1] = surface(R1, flat1, 0.05);
+  [R2, flat2] = surface(R2, flat2, -0.05);
+
   const mesh = makePanel(0.004, 0.004, matLens);
   const el = {
     id: ELEMENT_ID++, type: "thickLens", mesh,
-    props: { R1, R2, n, thickness, label },
+    props: { R1, R2, flat1, flat2, n, thickness, label },
     abcd(q){ return q; },
     abcdTransmit(q, ctx = {}) {
       const surfaceKind = ctx.surfaceKind || "front";
@@ -748,18 +830,13 @@ export function makeThickLens({
       const dirSign = Number.isFinite(ctx.dirSign) ? Number(ctx.dirSign) : 1;
 
       let C = 0;
-      const Rsurf = (surfaceKind === "back") ? Number(this.props.R2) : Number(this.props.R1);
+      const Rsurf = thickLensRadius(this, surfaceKind);
       if (Number.isFinite(Rsurf) && Math.abs(Rsurf) >= 1e-9) {
         const Reff = (dirSign >= 0) ? Rsurf : -Rsurf;
         C = (n1 - n2) / (Reff * n2);
       }
 
-      const D = n1 / n2;
-      const Aq = q.clone().mul(new Complex(1, 0));
-      const num = Aq.add(0);
-      const Cq = q.clone().mul(new Complex(C, 0));
-      const den = Cq.add(D);
-      return num.div(den);
+      return abcd(q, 1, 0, C, n1 / n2);
     },
     jones(j){ return j; }
   };
@@ -786,16 +863,9 @@ export function makeMirror({
     id: ELEMENT_ID++, type: "mirror", mesh,
     props: { flat, R, refl, n, dichroic, reflBand_nm, transBand_nm, thickness, label },
 
-    // Reflection on curved surface (unchanged)
     abcd(q){
       if (this.props.flat) return q;
-      const C = -2 / this.props.R;   // uses sign of R
-      const A = 1, B = 0, D = 1;
-      const Aq = q.clone().mul(new Complex(A, 0));
-      const num = Aq.add(B);
-      const Cq = q.clone().mul(new Complex(C, 0));
-      const den = Cq.add(D);
-      return num.div(den);
+      return abcd(q, 1, 0, -2 / this.props.R, 1);
     },
 
     // Transmission through spherical mirror substrate:
@@ -815,7 +885,7 @@ export function makeMirror({
       const n1 = Number.isFinite(ctx.n1) ? ctx.n1 : 1.0;
       const n2 = Number.isFinite(ctx.n2) ? ctx.n2 : nGlass;
 
-      let A = 1, B = 0, C = 0, D = 1;
+      let C = 0, D = 1;
 
       if (surfaceKind === "front") {
         // Determine direction based on refractive indices
@@ -837,11 +907,7 @@ export function makeMirror({
         C = -((nGlass - 1) / R);
       }
 
-      const Aq = q.clone().mul(new Complex(A, 0));
-      const num = Aq.add(B);
-      const Cq = q.clone().mul(new Complex(C, 0));
-      const den = Cq.add(D);
-      return num.div(den);
+      return abcd(q, 1, 0, C, D);
     },
 
     jones(j){ return j; }
@@ -860,7 +926,15 @@ export function makePolarizer({axisDeg=0, label}={}){
   const el = {
     id: ELEMENT_ID++, type:"polarizer", mesh, props:{ axisDeg, label },
     abcd(q){ return q; },
-    jones(j, ctx){ const th = axisAngleInUV(this, ctx, this.props.axisDeg); return Rtheta(-th).mul(MPol).mul(Rtheta(th)).mulVec(j); }
+    jones(j, ctx) {
+      const th = axisAngleInUV(this, ctx, this.props.axisDeg);
+      const transmitted = Rtheta(-th).mul(MPol).mul(Rtheta(th)).mulVec(j);
+      // An orthogonal field can leave a roundoff residual after the projection.
+      if (jNorm(transmitted) <= 8 * Number.EPSILON * jNorm(j)) {
+        return [new Complex(), new Complex()];
+      }
+      return transmitted;
+    }
   };
   mesh.userData.element = el; updateElementLabel(el); attachUGIAxis(el); return el;
 }
@@ -903,6 +977,63 @@ export function makeBeamBlock({label} = {}) {
   mesh.userData.element = el; updateElementLabel(el); return el;
 }
 
+export function makeIris({ apertureDiameter = 0.002, label } = {}) {
+  const size = 0.0042;
+  const depth = 0.0004;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(size, size),
+    new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide })
+  );
+  const visualGroup = new THREE.Group();
+  const housing = new THREE.Mesh(undefined, matIris);
+  visualGroup.add(housing);
+  mesh.add(visualGroup);
+
+  let previousRadiusX, previousRadiusY;
+  const el = {
+    id: ELEMENT_ID++, type: "iris", mesh,
+    props: { apertureDiameter: Number.isFinite(apertureDiameter) ? Math.max(0, apertureDiameter) : 0.002, label },
+    get maxApertureDiameter() {
+      // Leave a rim around the widest opening so the housing remains visible.
+      return 0.9 * size * Math.min(Math.abs(mesh.scale.x), Math.abs(mesh.scale.y));
+    },
+    get apertureDiameter() {
+      return Math.min(this.props.apertureDiameter, this.maxApertureDiameter);
+    },
+    refreshVisual() {
+      const diameter = this.apertureDiameter;
+      const max = this.maxApertureDiameter;
+      const fraction = max > 0 ? diameter / max : 0;
+      this.ugi.setAngle((2 * fraction - 1) * this.ugi.angleLimitDeg);
+      const radius = diameter / 2;
+      const radiusX = radius ? radius / Math.abs(mesh.scale.x) : 0;
+      const radiusY = radius ? radius / Math.abs(mesh.scale.y) : 0;
+      if (radiusX === previousRadiusX && radiusY === previousRadiusY) return;
+
+      const half = size / 2;
+      const outline = new THREE.Shape();
+      outline.moveTo(-half, -half).lineTo(half, -half).lineTo(half, half).lineTo(-half, half).closePath();
+      if (radius > 0) {
+        const hole = new THREE.Path();
+        hole.absellipse(0, 0, radiusX, radiusY, 0, 2 * Math.PI, true);
+        outline.holes.push(hole);
+      }
+      housing.geometry.dispose();
+      housing.geometry = new THREE.ExtrudeGeometry(outline, { depth, bevelEnabled: false, curveSegments: 32 });
+      housing.geometry.translate(0, 0, -depth / 2);
+      previousRadiusX = radiusX;
+      previousRadiusY = radiusY;
+    }
+  };
+  mesh.userData.element = el;
+  housing.userData.element = el;
+  const control = attachUGIAxis(el, size / 2);
+  control.angleLimitDeg = 60;
+  el.refreshVisual();
+  updateElementLabel(el);
+  return el;
+}
+
 export function makeGrating({mode="reflective", d_um=1.0, orders=1, label} = {}) {
   const mesh = makePanel(0.0042, 0.0042, matGrating);
   const el = {
@@ -910,6 +1041,175 @@ export function makeGrating({mode="reflective", d_um=1.0, orders=1, label} = {})
     abcd(q){ return q; }, jones(j){ return j; }
   };
   mesh.userData.element = el; updateElementLabel(el); return el;
+}
+
+/* ---------- Optional glass substrate behind thin transmissive elements ----------
+ * The element itself (coating, grating, polarizing film…) stays an infinitely thin surface at its origin.
+ * With a substrate, a glass slab of the chosen thickness and index sits right behind it, along the element's
+ * facing direction (+z), so transmitted light refracts in and out: a tilted plate shifts the beam sideways and
+ * moves its focus, just like a real plate beam splitter, dichroic or grating substrate.
+ */
+export const SUBSTRATE_TYPES = new Set(['beamSplitter', 'grating', 'mirror', 'polarizer', 'waveplate', 'faraday']);
+const SUBSTRATE_GAP = 5e-6;   // world metres between the thin surface and the slab, so both are hit in order
+
+export const SUBSTRATE_PROPS = ['substrate', 'substrateThickness', 'substrateN', 'substrateFresnel'];
+
+/** Element makers only keep their own parameters; this carries the substrate settings over (load, undo, duplicate). */
+export function copySubstrateProps(el, props) {
+  for (const key of SUBSTRATE_PROPS) if (props && key in props) el.props[key] = props[key];
+  return el;
+}
+
+/** Whether this element can carry a substrate (curved mirrors already model their own substrate). */
+export function supportsSubstrate(el) {
+  return SUBSTRATE_TYPES.has(el?.type) && !(el.type === 'mirror' && !el.props.flat);
+}
+
+/** True when the element currently has a substrate slab. */
+export function hasSubstrate(el) {
+  return supportsSubstrate(el) && !!el.props.substrate && Number(el.props.substrateThickness) > 0;
+}
+
+const matSubstrate = new THREE.MeshStandardMaterial({
+  color: 0x9bd8ff, metalness: 0.05, roughness: 0.15, transparent: true, opacity: 0.3, depthWrite: false, side: THREE.DoubleSide
+});
+
+/** Builds, resizes or removes the substrate slab to match the element's props. */
+export function refreshSubstrate(el) {
+  if (!el?.mesh) return;
+  const p = el.props;
+  if (SUBSTRATE_TYPES.has(el.type)) {
+    p.substrate = !!p.substrate;
+    p.substrateThickness = Number(p.substrateThickness) > 0 ? Number(p.substrateThickness) : 0.002;
+    p.substrateN = Number(p.substrateN) >= 1 ? Number(p.substrateN) : 1.5;
+    p.substrateFresnel = !!p.substrateFresnel;
+  }
+  const old = el._substrateMesh;
+  if (old) {
+    el.mesh.remove(old);
+    old.geometry.dispose();
+    old.children.forEach(child => { child.geometry?.dispose(); child.material?.dispose(); });
+    el._substrateMesh = null;
+  }
+  if (!hasSubstrate(el)) return;
+
+  // Local units: the slab is a child of the (scaled) element, so divide world sizes by the element's z scale.
+  const params = el.mesh.geometry?.parameters ?? {};
+  const w = params.width ?? 0.004, h = params.height ?? 0.004;
+  const sz = Math.abs(el.mesh.scale.z) || 2;
+  const depth = p.substrateThickness / sz, gap = SUBSTRATE_GAP / sz;
+  const slab = new THREE.Mesh(new THREE.BoxGeometry(w, h, depth), matSubstrate);
+  slab.position.z = gap + depth / 2;
+  slab.userData.element = el;
+  slab.userData.isSubstrate = true;
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(slab.geometry),
+    new THREE.LineBasicMaterial({ color: 0x9bd8ff, transparent: true, opacity: 0.6 }));
+  edges.raycast = () => {};
+  edges.userData.isVisualOnly = true;
+  slab.add(edges);
+  el.mesh.add(slab);
+  el._substrateMesh = slab;
+}
+
+/* ---------- Custom shape: a drawn top-view outline extruded vertically ---------- */
+
+// Surface models: a fixed reflectance R per face ('ratio') or the Fresnel equations ('fresnel').
+export const CUSTOM_SHAPE_SURFACES = ['ratio', 'fresnel'];
+const DEFAULT_CUSTOM_OUTLINE = [[-0.003, -0.005], [0.003, -0.005], [0.003, 0.005], [-0.003, 0.005]];
+
+/** Sanitized outline: [[along, across], ...] in metres, at least three finite points. */
+function customOutline(points) {
+  const outline = Array.isArray(points)
+    ? points.map(p => [Number(p?.[0]), Number(p?.[1])]).filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y))
+    : [];
+  return outline.length >= 3 ? outline : DEFAULT_CUSTOM_OUTLINE.map(p => [...p]);
+}
+
+/**
+ * Outline points are [along, across] in metres as drawn in the shape editor's top view: `along` follows the
+ * element's +z (the beam direction when unrotated), `across` its +x. The geometry is built at half size because
+ * every element is placed at scale 2, so the default scale shows the true size.
+ */
+export function refreshCustomShapeVisual(el) {
+  const p = el.props;
+  p.points = customOutline(p.points);
+  p.thickness = Math.max(1e-4, Number(p.thickness) || 0.005);
+  p.n = Number(p.n) >= 1 ? Number(p.n) : 1.5;
+  // Older shapes had a material: a mirror becomes R = 100 %, glass (and the retired absorber) R = 0 %.
+  if (p.material !== undefined) {
+    if (p.reflectance === undefined) p.reflectance = p.material === 'mirror' ? 1 : 0;
+    delete p.material;
+  }
+  p.surface = CUSTOM_SHAPE_SURFACES.includes(p.surface) ? p.surface : 'ratio';
+  p.reflectance = Math.min(1, Math.max(0, Number(p.reflectance) || 0));
+  // Dispersion: a constant n, a Sellmeier fit (catalogue glass or custom coefficients) or a loaded n(λ) table.
+  p.dispersion = ['constant', 'sellmeier', 'table'].includes(p.dispersion) ? p.dispersion : 'constant';
+  p.sellmeierMaterial = p.sellmeierMaterial === CUSTOM_SELLMEIER || SELLMEIER_MATERIALS[p.sellmeierMaterial] ? p.sellmeierMaterial : 'N-BK7';
+  const custom = p.sellmeierCustom ?? DEFAULT_CUSTOM_SELLMEIER;
+  p.sellmeierCustom = { B: [0, 1, 2].map(i => Number(custom.B?.[i]) || 0), C: [0, 1, 2].map(i => Number(custom.C?.[i]) || 0) };
+  p.dispersionTable = Array.isArray(p.dispersionTable) ? p.dispersionTable.filter(r => Number.isFinite(r?.[0]) && Number.isFinite(r?.[1])) : [];
+  p.dispersionSource = typeof p.dispersionSource === 'string' ? p.dispersionSource : '';
+
+  const half = p.thickness / 2;
+  const shape = new THREE.Shape(p.points.map(([along, across]) => new THREE.Vector2(across / 2, along / 2)));
+  const geometry = new THREE.ExtrudeGeometry(shape, { depth: half, bevelEnabled: false, curveSegments: 1 });
+  geometry.rotateX(Math.PI / 2);          // shape (x, y) → local (x, ·, z); extrusion runs down local y
+  geometry.translate(0, half / 2, 0);     // centred on the beam plane
+  geometry.computeBoundingBox();
+  // The transform dock reads width/height from the geometry parameters (local size × scale = world size).
+  geometry.parameters = { ...geometry.parameters, width: geometry.boundingBox.max.x - geometry.boundingBox.min.x, height: half };
+
+  const mesh = el.mesh;
+  mesh.geometry?.dispose();
+  mesh.geometry = geometry;
+  // Glass that turns more mirror-like as the fixed reflectance rises. Every face is hit from either side
+  // (light leaves through a back face), hence DoubleSide.
+  const r = p.surface === 'ratio' ? p.reflectance : 0.04;
+  mesh.material?.dispose?.();
+  mesh.material = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(0x9bd8ff).lerp(new THREE.Color(0xdfe7f0), r), metalness: 0.05 + 0.9 * r, roughness: 0.15 - 0.03 * r,
+    transparent: r < 0.99, opacity: 0.38 + 0.6 * r, depthWrite: r >= 0.99, side: THREE.DoubleSide
+  });
+
+  const oldEdges = mesh.children.find(child => child.userData.isShapeEdges);
+  if (oldEdges) { mesh.remove(oldEdges); oldEdges.geometry.dispose(); oldEdges.material.dispose(); }
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 25),
+    new THREE.LineBasicMaterial({ color: new THREE.Color(0x9bd8ff).lerp(new THREE.Color(0xffffff), r), transparent: true, opacity: 0.85 - 0.3 * r }));
+  edges.userData.isShapeEdges = true;
+  edges.userData.isVisualOnly = true;
+  edges.raycast = () => {};
+  mesh.add(edges);
+
+  placeCustomShapeLabel(el);
+}
+
+/** Short material description: "n=1.50", "N-BK7", "Sellmeier" (custom) or the data file's name. */
+export function customShapeMaterialName(p) {
+  if (p.dispersion === 'sellmeier') return p.sellmeierMaterial === CUSTOM_SELLMEIER ? 'Sellmeier' : p.sellmeierMaterial;
+  if (p.dispersion === 'table' && p.dispersionTable?.length) return p.dispersionSource?.replace(/\.[^.]+$/, '') || 'n(λ) data';
+  return `n=${(Number(p.n) || 1.5).toFixed(2)}`;
+}
+
+// Keep the label above the top face (label offsets are in the element's local, half-size units).
+function placeCustomShapeLabel(el) {
+  const label = el.mesh.children.find(child => child.isSprite);
+  if (label) label.position.y = Math.max(0.0025, el.props.thickness / 4 + 0.0012);
+}
+
+export function makeCustomShape({ points, thickness = 0.005, n = 1.5, surface = 'ratio', reflectance, material, label,
+  dispersion, sellmeierMaterial, sellmeierCustom, dispersionTable, dispersionSource } = {}) {
+  const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial());
+  const el = {
+    id: ELEMENT_ID++, type: 'customShape', mesh,
+    props: { points: customOutline(points), thickness, n, surface, reflectance, material, label,
+      dispersion, sellmeierMaterial, sellmeierCustom, dispersionTable, dispersionSource },
+    abcd(q){ return q; }, jones(j){ return j; }
+  };
+  mesh.userData.element = el;
+  refreshCustomShapeVisual(el);
+  updateElementLabel(el);
+  placeCustomShapeLabel(el);
+  return el;
 }
 
 export function makeMultimeter({label} = {}){
@@ -926,10 +1226,11 @@ export function updateElementLabel(el){
     const hasCustomLabel = customLabel != null && customLabel.trim() !== '';
     const fmtMm = (m, digits = 1) => Number.isFinite(m) ? (m * 1000).toFixed(digits) : "inf";
     const fmtNum = (v, digits = 2, fallback = "inf") => Number.isFinite(v) ? Number(v).toFixed(digits) : fallback;
+    const fmtRadius = r => Number.isFinite(r) ? `${fmtMm(r)} mm` : "flat";
 
     const defaultText =
         el.type === "lens" ? `Thin Lens f=${(el.props.f * 1000).toFixed(1)} mm` :
-        el.type === "thickLens" ? `Thick Lens (R1=${fmtMm(el.props.R1)} mm, R2=${fmtMm(el.props.R2)} mm, n=${fmtNum(el.props.n, 2, "1.50")}, t=${fmtMm(el.props.thickness, 2)} mm)` :
+        el.type === "thickLens" ? `Thick Lens (R1=${fmtRadius(thickLensRadius(el, 'front'))}, R2=${fmtRadius(thickLensRadius(el, 'back'))}, n=${fmtNum(el.props.n, 2, "1.50")}, t=${fmtMm(el.props.thickness, 2)} mm)` :
         el.type === "mirror" ? (
             el.props.dichroic ?
             (el.props.flat ? `Mirror (Dichroic)` : `Mirror (R=${(el.props.R * 1000).toFixed(1)} mm, Dichroic)`) :
@@ -939,58 +1240,11 @@ export function updateElementLabel(el){
         el.type === "waveplate" ? (el.props.type === 'Custom' ? `Waveplate (Δ=${THREE.MathUtils.radToDeg(el.props.delta || 0).toFixed(1)}°)`: `Waveplate (${el.props.type})`) :
         el.type === "beamSplitter" ? (el.props.polarizing ? `PBS (T=${el.props.polTransmit[0]})` : `Beam Splitter R=${Math.round(el.props.R * 100)}%`) :
         el.type === "beamBlock" ? `Beam Block` :
+        el.type === "iris" ? `Iris` :
         el.type === "grating" ? `Grating (${el.props.mode === "reflective" ? "R" : "T"}, d=${(el.props.d_um).toFixed(3)}µm, ±${el.props.orders|0})` :
         el.type === "multimeter" ? `Detector` :
-        el.type === "faraday" ? `Faraday (${el.props.phiDeg}°)` : "";
+        el.type === "faraday" ? `Faraday (${el.props.phiDeg}°)` :
+        el.type === "customShape" ? `Shape (${customShapeMaterialName(el.props)}, ${el.props.surface === 'fresnel' ? 'Fresnel' : `R=${Math.round((el.props.reflectance ?? 0) * 100)}%`})` : "";
 
-    const txt = hasCustomLabel ? customLabel : defaultText;
-
-    let spr = el.mesh.children.find(c => c.isSprite);
-
-    if (!spr && !txt) return;
-    if (!spr) {
-        spr = makeLabel(txt);
-        el.mesh.add(spr);
-    }
-    
-    if (!txt) {
-        spr.visible = false;
-        return;
-    }
-    spr.visible = true;
-
-    // Create a new canvas to prevent drawing artifacts.
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    const fs = 48;
-    ctx.font = `Bold ${fs}px Arial`;
-    
-    const w = Math.max(1, ctx.measureText(txt).width + 20);
-    const h = fs + 16;
-    canvas.width = w;
-    canvas.height = h;
-
-    // Redraw everything on the new canvas.
-    ctx.font = `Bold ${fs}px Arial`;
-    ctx.fillStyle = "rgba(0, 0, 0, 0.5)";
-    ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(txt, w / 2, h / 2);
-    
-    // Create a new texture from the new canvas.
-    const newTexture = new THREE.CanvasTexture(canvas);
-    newTexture.minFilter = THREE.LinearFilter;
-    
-    // Dispose of the old texture and apply the new one.
-    spr.material.map?.dispose();
-    spr.material.map = newTexture;
-    spr.material.needsUpdate = true;
-
-    // Reset the sprite's scale to match the new texture's aspect ratio.
-    spr.scale.set(w / 40000, h / 40000, 1);
-    
-    // Invalidate the cached world scale so it gets recalculated correctly.
-    delete spr.userData.desiredWorldScale;
+    updateObjectLabel(el.mesh, hasCustomLabel ? customLabel : defaultText);
 }

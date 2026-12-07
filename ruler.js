@@ -5,89 +5,42 @@
 
 // ruler.js — A self-contained 3-point measurement tool for a Three.js scene.
 import * as THREE from 'three';
+import { renderLabel, LABEL_ACCENTS } from './label-sprite.js?v=1.1.0';
 
 let ruler = null;
 let rulerFolder = null;
+let rulerReadouts = null;
 const rulerUIState = {
     p1: { x: 0, y: 0, z: 0 },
     p2: { x: 0, y: 0, z: 0 },
     p3: { x: 0, y: 0, z: 0 },
     readouts: {
-        dist12: '0.00 mm',
-        dist23: '0.00 mm',
-        angle: '0.00°'
+        dist12: '0.00',
+        dist23: '0.00',
+        angle: '0.00'
     }
 };
 
 /**
- * Creates and updates a 3D text label sprite.
+ * Creates a 3D text label sprite in the workspace label style.
  * @param {string} text - The initial text for the label.
- * @param {object} options - Style options for the label.
+ * @param {string|null} accent - Accent dot color, or null for none.
  * @returns {THREE.Sprite} - The created sprite with an `updateText` method.
  */
-function makeRulerLabel(text, { fontSize = 48, color = 'white', background = 'rgba(0,0,0,0.5)' } = {}) {
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    ctx.font = `Bold ${fontSize}px Arial`;
-
-    const w = Math.max(1, ctx.measureText(text).width + 20);
-    const h = fontSize + 16;
-    canvas.width = w;
-    canvas.height = h;
-
-    ctx.font = `Bold ${fontSize}px Arial`;
-    if (background) {
-        ctx.fillStyle = background;
-        ctx.fillRect(0, 0, w, h);
-    }
-    ctx.fillStyle = color;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, w / 2, h / 2);
-
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.minFilter = THREE.LinearFilter;
-    const mat = new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true });
-    const spr = new THREE.Sprite(mat);
-    spr.scale.set(w / 40000, h / 40000, 1);
+function makeRulerLabel(text, accent = LABEL_ACCENTS.ruler) {
+    const spr = new THREE.Sprite(new THREE.SpriteMaterial({ depthTest: false, transparent: true }));
     spr.renderOrder = 10;
-    
-    // #################### FIX IS HERE ####################
-    // Attach a robust update function to the sprite for efficient text changes.
-    // This version creates a new canvas and texture each time to avoid WebGL errors
-    // that can occur when resizing an existing canvas texture.
-    spr.updateText = function(newText) {
-        const newCanvas = document.createElement('canvas');
-        const newCtx = newCanvas.getContext('2d');
-        newCtx.font = `Bold ${fontSize}px Arial`;
-
-        const w = Math.max(1, newCtx.measureText(newText).width + 20);
-        const h = fontSize + 16;
-        newCanvas.width = w;
-        newCanvas.height = h;
-
-        newCtx.font = `Bold ${fontSize}px Arial`;
-        if (background) {
-            newCtx.fillStyle = background;
-            newCtx.fillRect(0, 0, w, h);
-        }
-        newCtx.fillStyle = color;
-        newCtx.textAlign = 'center';
-        newCtx.textBaseline = 'middle';
-        newCtx.fillText(newText, w / 2, h / 2);
-        
-        const newTexture = new THREE.CanvasTexture(newCanvas);
-        newTexture.minFilter = THREE.LinearFilter;
-        
-        // Dispose of the old texture to prevent memory leaks
+    // Replaces the texture on every change; resizing an existing canvas texture can trigger WebGL errors.
+    spr.updateText = function (newText) {
+        if (this.userData.text === newText) return;
+        const { texture, worldWidth, worldHeight } = renderLabel(newText, { accent });
         this.material.map?.dispose();
-        
-        this.material.map = newTexture;
+        this.material.map = texture;
         this.material.needsUpdate = true;
-        this.scale.set(w / 40000, h / 40000, 1);
+        this.scale.set(worldWidth, worldHeight, 1);
+        this.userData.text = newText;
     };
-    // ######################################################
-
+    spr.updateText(text);
     return spr;
 }
 
@@ -126,9 +79,9 @@ export function addRuler(context, position = new THREE.Vector3(0, 0, 0)) {
     const l1 = new THREE.Line(new THREE.BufferGeometry(), lineMat);
     const l2 = new THREE.Line(new THREE.BufferGeometry(), lineMat);
 
-    const p1Label = makeRulerLabel('P1'); p1.add(p1Label); p1Label.position.set(0, 0.0025, 0);
-    const p2Label = makeRulerLabel('P2'); p2.add(p2Label); p2Label.position.set(0, 0.0025, 0);
-    const p3Label = makeRulerLabel('P3'); p3.add(p3Label); p3Label.position.set(0, 0.0025, 0);
+    const p1Label = makeRulerLabel('P1', '#ff8080'); p1.add(p1Label); p1Label.position.set(0, 0.0025, 0);
+    const p2Label = makeRulerLabel('P2', '#80ff80'); p2.add(p2Label); p2Label.position.set(0, 0.0025, 0);
+    const p3Label = makeRulerLabel('P3', '#8080ff'); p3.add(p3Label); p3Label.position.set(0, 0.0025, 0);
 
     const dist12Label = makeRulerLabel('0.00 mm');
     const dist23Label = makeRulerLabel('0.00 mm');
@@ -216,9 +169,9 @@ export function updateRuler() {
     }
     angleLabel.position.copy(p2.position).add(bisector.multiplyScalar(0.005));
 
-    rulerUIState.readouts.dist12 = `${(dist12 * 1000).toFixed(2)} mm`;
-    rulerUIState.readouts.dist23 = `${(dist23 * 1000).toFixed(2)} mm`;
-    rulerUIState.readouts.angle = `${angle.toFixed(2)}°`;
+    rulerUIState.readouts.dist12 = (dist12 * 1000).toFixed(2);
+    rulerUIState.readouts.dist23 = (dist23 * 1000).toFixed(2);
+    rulerUIState.readouts.angle = angle.toFixed(2);
 
     ['p1', 'p2', 'p3'].forEach(p => {
         rulerUIState[p].x = ruler.points[p].position.x * 1000;
@@ -226,47 +179,46 @@ export function updateRuler() {
         rulerUIState[p].z = ruler.points[p].position.z * 1000;
     });
 
-    if (rulerFolder) {
-        rulerFolder.controllers.forEach(c => c.updateDisplay());
+    if (rulerFolder && !rulerFolder._destroyed) {
+        rulerFolder.foldersRecursive().forEach(folder => folder.controllers.forEach(c => c.updateDisplay()));
+        rulerReadouts?.set('dist12', (dist12 * 1000).toFixed(2))
+            .set('dist23', (dist23 * 1000).toFixed(2))
+            .set('angle', angle.toFixed(2));
     }
 }
 
 /**
- * Creates or recreates the GUI panel for the measurement ruler.
- * @param {GUI} gui - The main lil-gui instance.
+ * Creates or recreates the inspector sections for the measurement ruler.
+ * @param {Section} panel - The inspector root (ui-kit Panel).
  * @param {function} pushHistory - The function to call to save an undo state.
- * @param {object} context - The main app context for removeRuler.
+ * @param {object} context - The main app context (kept for API compatibility).
  */
-export function buildRulerUI(gui, pushHistory, context) {
+export function buildRulerUI(panel, pushHistory, context) {
     if (rulerFolder) rulerFolder.destroy();
+    void context;
 
-    rulerFolder = gui.addFolder("Measurement Tool");
-    rulerFolder.open();
+    rulerFolder = panel.addFolder('Measurements');
+    rulerReadouts = rulerFolder.addMetrics()
+        .add('dist12', { label: 'P1 → P2', value: rulerUIState.readouts.dist12, unit: 'mm' })
+        .add('dist23', { label: 'P2 → P3', value: rulerUIState.readouts.dist23, unit: 'mm' })
+        .add('angle', { label: 'Angle at P2', value: rulerUIState.readouts.angle, unit: '°', wide: true });
 
-    const addPointControls = (pointName, pointObject) => {
-        const folder = rulerFolder.addFolder(`Point ${pointName.toUpperCase()} Position (mm)`);
-        folder.add(rulerUIState[pointName], 'x').name('X').onFinishChange(v => {
-            pointObject.position.x = v / 1000; updateRuler(); pushHistory();
-        });
-        folder.add(rulerUIState[pointName], 'y').name('Y').onFinishChange(v => {
-            pointObject.position.y = v / 1000; updateRuler(); pushHistory();
-        });
-        folder.add(rulerUIState[pointName], 'z').name('Z').onFinishChange(v => {
-            pointObject.position.z = v / 1000; updateRuler(); pushHistory();
-        });
-    };
-
-    addPointControls('p1', ruler.points.p1);
-    addPointControls('p2', ruler.points.p2);
-    addPointControls('p3', ruler.points.p3);
-
-    const readoutsFolder = rulerFolder.addFolder("Readouts");
-    readoutsFolder.add(rulerUIState.readouts, 'dist12').name('Dist P1-P2').disable();
-    readoutsFolder.add(rulerUIState.readouts, 'dist23').name('Dist P2-P3').disable();
-    readoutsFolder.add(rulerUIState.readouts, 'angle').name('Angle').disable();
-    readoutsFolder.open();
-    
-    rulerFolder.add({ remove: () => removeRuler(context) }, 'remove').name("Delete Tool");
+    const points = rulerFolder.addFolder('Points');
+    for (const pointName of ['p1', 'p2', 'p3']) {
+        const pointObject = ruler.points[pointName];
+        points.addVector(rulerUIState[pointName], ['x', 'y', 'z'], `${pointName.toUpperCase()} position (mm)`)
+            .onChange((value, axis) => {
+                // Live preview while a stepper is held; history is recorded on release.
+                pointObject.position[axis] = value / 1000;
+                updateRuler();
+            })
+            .onFinishChange((value, axis) => {
+                pointObject.position[axis] = value / 1000;
+                updateRuler();
+                pushHistory();
+            });
+    }
+    points.addNote('Drag the colored points in the workspace, or type exact coordinates.', 'muted');
 }
 
 /**

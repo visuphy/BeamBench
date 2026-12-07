@@ -42,13 +42,15 @@ By combining these methods, BeamBench offers a physically accurate and quantitat
 ## How to Use
 
 1.  **Open the [Live Demo](https://visuphy.github.io/BeamBench/).**
-2.  **Add Components:** Drag elements from the palette on the left onto the main workspace.
-3.  **Select & Modify:** Click on any component in the scene to select it.
+2.  **Add Components:** Drag a component from the **Library** on the left onto the workspace, or click it to place it at the center of the view. The **Objects** tab lists everything on the table. **Custom Shape** opens a drawing editor first: draw any top-view outline (polygon, freehand or a preset such as a prism or wedge), with its corner angles shown, then set its thickness, refractive index (constant, a Sellmeier fit for catalogue glasses such as N-BK7, fused silica, CaF₂ or sapphire, custom Sellmeier coefficients, or n(λ) data loaded from a CSV/text file, so a broadband beam disperses) and surface: a fixed reflection/transmission ratio, or the Fresnel equations (reflection and transmission per face from the angle of incidence and the beam's s/p polarization, including total internal reflection and its phase shift). It is extruded into the scene, and the Inspector lists every face the beam meets with its angle, R and T. **Edit shape…** reopens the outline. Beam splitters, gratings, flat and dichroic mirrors, polarizers, waveplates and Faraday rotators can also get an optional **glass substrate** (thickness, index, optional back-face Fresnel reflection) so transmitted beams refract through a real plate.
+3.  **Select & Modify:** Click any component in the scene (or in the Objects list) to select it. Ctrl+click adds to the selection.
 4.  **Adjust Properties:**
-    *   Use the **on-screen gizmos** at the bottom to translate, rotate, or resize the selected component.
-    *   Use the **"Selected Element" panel** on the right to fine-tune its physical properties (e.g., focal length, reflectance, axis angle).
-5.  **Analyze:** The "Output Beam Characteristics" panel provides a live-updating analysis of the beam immediately after it interacts with the selected component.
-6.  **Save Your Work:** Use the "Save State" and "Load State" buttons to manage your designs.
+    *   Use the on-screen gizmos and the **transform dock** at the bottom (Move `W`, Rotate `E`, Resize `R`) to position the selected component, or type exact values.
+    *   Use the **Inspector** on the right to fine-tune its physical properties (e.g., focal length, reflectance, axis angle). Numeric fields accept arithmetic such as `50*2` or `pi/4`, step with ↑/↓, and can be scrubbed by dragging their label.
+5.  **Analyze:** The Inspector's **Output beam** and **Polarization state** sections give a live readout of the beam just after the selected component. Sources offer a **Beam caustic** plot.
+6.  **Tune the View:** The **Scene settings** tab and the view toolbar control ray-tracing limits, beam width, grid, labels, polarization markers, backdrop and camera.
+7.  **Export a Figure:** **Export sketch** opens a top-view diagram of the setup with labeled components and beam direction arrows. Annotate it with pen, lines, arrows, boxes, text or images (shortcuts `V P L A D B T I`, Shift snaps angles, arrow keys nudge, `[` / `]` resize all text), then copy it to the clipboard or download it as SVG or PNG. Your annotations are kept when you change the scene and reopen the sketch.
+8.  **Save Your Work:** Use **Open** and **Save** in the top bar (Ctrl+O / Ctrl+S). Press `?` for all keyboard shortcuts.
 
 ## Running Locally
 

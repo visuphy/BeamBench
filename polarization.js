@@ -5,10 +5,12 @@
 
 // polarization.js — pooled, throttled polarization markers
 import * as THREE from 'three';
-import { buildTransverseBasis } from './beam-frame.js?v=1.0.15';
+import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
+import { jNorm } from './optics.js?v=1.1.0';
 
 // Define a fixed, nominal wavelength (e.g., 550nm green) for all visualizations.
 const NOMINAL_WAVELENGTH_M = 550e-9;
+const MAX_FLOAT32 = 3.4028234663852886e38;
 
 /** Make a group to hold polarization markers (with an internal pool). */
 export function createPolGroup(scene){
@@ -89,7 +91,7 @@ export function addMarker(group, pos, dir, J, options = {}){
     k, u, v,
     Ex: J[0],              // horizontal component (along v)
     Ey: J[1],              // vertical   component (along u)
-    scale: 0.01,
+    scale: 0.01 / Math.max(1, jNorm(J) / MAX_FLOAT32), // Keep rendered marker coordinates finite.
     phase: normalizedPhase, // Store the NORMALIZED spatial phase for the travelling wave
   };
   // Do an immediate update so it shows before the next animate()
