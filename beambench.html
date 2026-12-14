@@ -661,8 +661,11 @@
   .sb-hint { display: inline-flex; align-items: center; gap: 4px; }
   .sb-credit { padding-left: 10px; border-left: 1px solid var(--line); }
   .sb-credit a { color: var(--text-2); font-weight: 600; }
+  .sb-legal { display: inline-flex; gap: 10px; padding: 0 10px; white-space: nowrap; }
+  .sb-legal a { color: var(--text-2); }
   @media (max-width: 1360px) { .sb-hints { display: none; } }
-  @media (max-width: 900px) { #sb-selection { display: none; } }
+  @media (max-width: 1100px) { #sb-selection { display: none; } }
+  @media (min-width: 761px) and (max-width: 860px) { #sb-grid { display: none; } }
   @media (max-width: 600px) { .sb-credit, #sb-grid { display: none; } }
 
   #gizmo-controls {
@@ -1128,6 +1131,7 @@
       <span class="sb-hint"><kbd>Ctrl</kbd>+click multi-select</span>
     </span>
     <span class="sb-credit">© 2026 <a href="https://github.com/visuphy" target="_blank" rel="noopener" title="Visit VisuPhy on GitHub">VisuPhy</a></span>
+    <span class="sb-legal"><a href="/impressum.html" target="_blank">Impressum</a><a href="/datenschutz.html" target="_blank">Privacy</a></span>
   </footer>
 
   <div id="toasts" aria-live="polite" aria-atomic="false"></div>
