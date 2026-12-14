@@ -8,9 +8,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>BeamBench - Introduction</title>
-    <link rel="icon" type="image/png" href="https://raw.githubusercontent.com/visuphy/visuphy.github.io/refs/heads/main/favicon.png">
+    <link rel="icon" type="image/png" href="/favicon.png">
 
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.1.1/css/all.min.css" />
+    <link rel="stylesheet" href="/assets/fontawesome-6.1.1/css/all.min.css" />
 
     <link rel="stylesheet" href="intro_style.css">
 
@@ -29,7 +29,7 @@
         };
     </script>
     <script type="text/javascript" id="MathJax-script" async
-        src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js">
+        src="/assets/mathjax-3.2.2/es5/tex-svg.js">
     </script>
 
 </head>
@@ -106,6 +106,8 @@
         <div class="comments-section">
              <h2>Comments & Discussion</h2>
              <p>Discussions for <strong>BeamBench</strong> can be found on its GitHub repository, or you can leave comments here.</p>
+            <!-- Inactive until the visitor clicks "Show comments" (see /layout.js). -->
+            <template class="comments-embed">
             <script src="https://giscus.app/client.js"
         data-repo="visuphy/BeamBench"
         data-repo-id="R_kgDOPoFvJQ"
@@ -122,6 +124,7 @@
         crossorigin="anonymous"
         async>
 </script>
+            </template>
             <noscript>Please enable JavaScript to view the comments.</noscript>
         </div>
 
