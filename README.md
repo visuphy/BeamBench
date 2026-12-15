@@ -2,46 +2,48 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
-BeamBench is an interactive, browser-based 3D sandbox for designing and simulating optical systems. It provides real-time visualization of Gaussian beam propagation and polarization effects, making it an ideal tool for students, educators, and researchers to prototype and understand complex optical setups.
+**BeamBench** is a free, open-source 3D optical bench that runs in your web browser. Place lasers, lenses, mirrors, prisms, polarization optics and gratings on a 3D table, and see how the beam's size, focus, polarization and colour change as you move them. It is made for students, teachers, and anyone who plans or explains an optical setup.
 
-### [🚀 Launch the Live Demo 🚀](https://visuphy.github.io/BeamBench/)
+### [🚀 Open BeamBench](https://visuphy.org/BeamBench/beambench.html) · [About BeamBench](https://visuphy.org/BeamBench/)
 
-![BeamBench Screenshot](Screenshot.webp)
+![BeamBench: a glass prism splits white light into a spectrum, and a HeNe laser passes a quarter-wave plate and a polarizing beam splitter, with live detector readings](Screenshot.webp)
 
-## Key Features
+## Features
 
-*   **Interactive 3D Workspace:** Drag, drop, and manipulate optical components with intuitive on-screen gizmos for translation, rotation, and scaling.
-*   **Comprehensive Component Library:** Build your system with a wide range of elements:
-    *   Gaussian Beam Sources (including broadband)
-    *   Lenses and Mirrors (flat, curved, and dichroic)
-    *   Polarizers and Waveplates (HWP, QWP, custom)
-    *   Faraday Rotators
-    *   Beam Splitters (polarizing and non-polarizing)
-    *   Diffraction Gratings (reflective and transmissive)
-    *   Detectors, Beam Blocks, and a 3-Point Measurement Tool.
-*   **Accurate Physics Engine:** The simulation is built on a robust physics engine that models:
-    *   **Gaussian Beam Propagation** using the ABCD matrix formalism.
-    *   **Polarization Transformations** using Jones calculus.
-*   **Real-Time Analytics:** Select any component to view detailed readouts of the output beam's intensity, waist size, radius of curvature, polarization state (Ψ and χ), and other key parameters.
-*   **Broadband Source Simulation:** Model sources with a defined spectral bandwidth and observe chromatic effects like dispersion from gratings.
-*   **Save & Load:** Save your entire optical setup to a JSON file and load it back anytime. Full undo/redo history is supported.
-*   **Zero Installation:** Runs entirely in your browser using WebGL and Three.js. No installation or plugins are required.
+*   **Build setups in 3D.** Drag components onto the table, then move and rotate them by hand or type exact positions and angles. Works with a mouse, trackpad or touch screen.
+*   **Follow laser beams.** See where a Gaussian beam focuses and how large it is anywhere along its path, also after mirrors and beam splitters. Set the wavelength, waist, M² and astigmatism, or switch a source to a bundle of geometric rays.
+*   **Read exact values.** Select any component to see the beam it sends on: radius, wavefront curvature, waist size and position, Rayleigh range, wavelength, relative intensity and polarization (azimuth Ψ and ellipticity χ). Plot the beam caustic of a source in a dockable window.
+*   **Explore polarization.** Combine polarizers, half- and quarter-wave plates, Faraday rotators and polarizing beam splitters, and watch the polarization state change along the beam.
+*   **Model prisms and glass.** Draw any glass shape, such as a prism, wedge or block, and choose its material: a glass catalogue (N-BK7, N-F2, N-SF6, N-SF11, fused silica, CaF₂, sapphire, PMMA, water), your own Sellmeier coefficients, or measured index data from a CSV/text file. Each face uses a fixed reflection/transmission ratio or the Fresnel equations, with s/p polarization, total internal reflection and its phase shift. Flat mirrors, beam splitters, polarizers, waveplates, gratings and Faraday rotators can also get a real glass substrate.
+*   **See colour and dispersion.** Give a source a bandwidth and watch prisms and diffraction gratings spread it into a spectrum, or separate wavelength bands with dichroic mirrors.
+*   **Make figures.** Export a to-scale top-view sketch of your setup, add arrows, lines, boxes, text and images, and save it as SVG or PNG for reports, theses and slides.
+*   **Save and share setups.** Save your bench as a JSON file, open it later or send it to someone else. Full undo/redo history.
+*   **Zero installation.** Runs entirely in your browser with WebGL and three.js. No account, no plugins.
 
-## Core Principles
+## Components
 
-The simulation is built on two fundamental methods used in optical physics: the ABCD matrix formalism for Gaussian beams and Jones calculus for polarization.
+| Group | Components |
+| --- | --- |
+| Sources | Gaussian beam (bandwidth, M², astigmatism, polarization), ray bundle |
+| Lenses & mirrors | Thin lens, thick lens, flat / spherical / dichroic mirror, beam splitter, custom glass shape |
+| Polarization | Polarizer, half-wave / quarter-wave / custom waveplate, Faraday rotator, polarizing beam splitter |
+| Apertures & diffraction | Beam block, iris, reflective and transmissive grating |
+| Measurement | Detector, three-point ruler for distances and angles |
 
-#### ABCD Matrix Formalism
-This powerful technique describes the propagation of a Gaussian beam through an optical system. The state of the beam is captured by the complex beam parameter $q$, which encodes the beam's spot size $w(z)$ and wavefront radius of curvature $R(z)$. Each optical element is represented by a 2x2 "ABCD" matrix. By multiplying these matrices, we can accurately trace the evolution of the beam's properties throughout the entire system.
+## How It Works
 
-#### Jones Calculus
-To model polarization, BeamBench uses Jones calculus. The polarization state of light is represented by a 2-element Jones vector. Optical elements that affect polarization, such as polarizers and waveplates, are represented by 2x2 Jones matrices. Applying an element's matrix to an incoming beam's vector precisely calculates the output polarization state.
+BeamBench traces every beam through the setup in 3D, including folded paths through mirrors and beam splitters.
 
-By combining these methods, BeamBench offers a physically accurate and quantitative simulation of complex optical phenomena directly in your browser.
+*   **Gaussian beams** are propagated with the **ABCD matrix formalism**. The beam is described by the complex beam parameter $q$, which encodes the spot size $w(z)$ and the wavefront radius of curvature $R(z)$; each element is a 2×2 ABCD matrix.
+*   **Polarization** uses **Jones calculus**: the field is a 2-element Jones vector, and polarizers, waveplates and rotators are 2×2 Jones matrices.
+*   **Glass surfaces** use **Snell's law** and the **Fresnel equations**; the refractive index of glass comes from the **Sellmeier equation** or tabulated data.
+*   **Gratings** use the grating equation for each spectral sample of a broadband source.
+
+The beam model is paraxial, so BeamBench is meant for learning, planning and quick checks rather than final optical design.
 
 ## How to Use
 
-1.  **Open the [Live Demo](https://visuphy.github.io/BeamBench/).**
+1.  **Open the [Live Demo](https://visuphy.org/BeamBench/beambench.html).**
 2.  **Add Components:** Drag a component from the **Library** on the left onto the workspace, or click it to place it at the center of the view. The **Objects** tab lists everything on the table. **Custom Shape** opens a drawing editor first: draw any top-view outline (polygon, freehand or a preset such as a prism or wedge), with its corner angles shown, then set its thickness, refractive index (constant, a Sellmeier fit for catalogue glasses such as N-BK7, fused silica, CaF₂ or sapphire, custom Sellmeier coefficients, or n(λ) data loaded from a CSV/text file, so a broadband beam disperses) and surface: a fixed reflection/transmission ratio, or the Fresnel equations (reflection and transmission per face from the angle of incidence and the beam's s/p polarization, including total internal reflection and its phase shift). It is extruded into the scene, and the Inspector lists every face the beam meets with its angle, R and T. **Edit shape…** reopens the outline. Beam splitters, gratings, flat and dichroic mirrors, polarizers, waveplates and Faraday rotators can also get an optional **glass substrate** (thickness, index, optional back-face Fresnel reflection) so transmitted beams refract through a real plate.
 3.  **Select & Modify:** Click any component in the scene (or in the Objects list) to select it. Ctrl+click adds to the selection.
 4.  **Adjust Properties:**
@@ -54,7 +56,7 @@ By combining these methods, BeamBench offers a physically accurate and quantitat
 
 ## Running Locally
 
-BeamBench is a static web application and does not require a complex build process. However, due to browser security policies regarding ES Modules (`import`/`export`), you must serve the files from a local web server.
+BeamBench is a static web application with no build step. Because it uses ES modules, the files must be served by a local web server rather than opened directly.
 
 1.  **Clone the repository:**
     ```sh
@@ -62,17 +64,12 @@ BeamBench is a static web application and does not require a complex build proce
     cd BeamBench
     ```
 
-2.  **Start a local server:** A simple one-liner using Python is sufficient.
-    *   If you have Python 3:
-        ```sh
-        python -m http.server
-        ```
-    *   If you have Python 2:
-        ```sh
-        python -m SimpleHTTPServer
-        ```
+2.  **Start a local server**, for example with Python 3:
+    ```sh
+    python -m http.server
+    ```
 
-3.  **Open in your browser:** Navigate to `http://localhost:8000` (or the address provided by your server).
+3.  **Open** `http://localhost:8000/beambench.html` in your browser.
 
 ## Author & License
 
@@ -88,4 +85,4 @@ Welcome, contributors! This web application is still in its beta phase, and we w
 *   **Found a bug or have a feature request?** Please [report it on our GitHub Issues page](https://github.com/visuphy/BeamBench/issues).
 *   **Want to contribute code?** We are happy to review and accept pull requests. Feel free to fork the repository and submit your changes.
 
-Your feedback and contributions are greatly appreciated
+Your feedback and contributions are greatly appreciated.

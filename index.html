@@ -7,8 +7,66 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>BeamBench - Introduction</title>
+    <title>BeamBench: Free 3D Optical Bench Simulator | VisuPhy</title>
+    <meta name="description" content="Free 3D optical bench in your browser. Place lasers, lenses, mirrors, prisms, waveplates and gratings, and see Gaussian beams, polarization and dispersion live.">
+    <link rel="canonical" href="https://visuphy.org/BeamBench/">
     <link rel="icon" type="image/png" href="/favicon.png">
+
+    <!-- Preview for links shared on social media and in chat apps -->
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="VisuPhy">
+    <meta property="og:title" content="BeamBench: Free 3D Optical Bench Simulator">
+    <meta property="og:description" content="Free 3D optical bench in your browser. Place lasers, lenses, mirrors, prisms, waveplates and gratings, and see Gaussian beams, polarization and dispersion live.">
+    <meta property="og:url" content="https://visuphy.org/BeamBench/">
+    <meta property="og:image" content="https://visuphy.org/BeamBench/Screenshot.webp">
+    <meta property="og:image:alt" content="BeamBench: a prism splits white light into a spectrum on a 3D optical table">
+    <meta name="twitter:card" content="summary_large_image">
+
+    <script type="application/ld+json">
+    {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "BeamBench",
+        "url": "https://visuphy.org/BeamBench/",
+        "sameAs": "https://github.com/visuphy/BeamBench",
+        "description": "BeamBench is a free, open-source 3D optical bench simulator that runs in a web browser. It simulates Gaussian laser beams, polarization, refraction, Fresnel reflection and dispersion through lenses, mirrors, prisms, waveplates, beam splitters and diffraction gratings.",
+        "applicationCategory": "EducationalApplication",
+        "applicationSubCategory": "Optics simulation",
+        "operatingSystem": "Any (runs in a web browser)",
+        "browserRequirements": "Requires WebGL",
+        "isAccessibleForFree": true,
+        "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "EUR"
+        },
+        "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "image": "https://visuphy.org/BeamBench/Screenshot.webp",
+        "screenshot": "https://visuphy.org/BeamBench/Screenshot.webp",
+        "featureList": [
+            "3D drag-and-drop optical bench",
+            "Gaussian beam propagation with ABCD matrices",
+            "Polarization with Jones calculus",
+            "Prisms and custom glass shapes with Fresnel equations and total internal reflection",
+            "Glass dispersion with Sellmeier equations and a glass catalogue",
+            "Broadband sources, diffraction gratings and dichroic mirrors",
+            "Live readouts of beam radius, curvature, waist, Rayleigh range and polarization",
+            "Beam caustic plot",
+            "To-scale setup sketch export as SVG or PNG",
+            "Save and load setups as files"
+        ],
+        "author": {
+            "@type": "Person",
+            "name": "Hussein Tofaili",
+            "url": "https://github.com/Hussein-Tofaili"
+        },
+        "publisher": {
+            "@type": "Organization",
+            "name": "VisuPhy",
+            "url": "https://visuphy.org/"
+        }
+    }
+    </script>
 
     <link rel="stylesheet" href="/assets/fontawesome-6.1.1/css/all.min.css" />
 
@@ -16,22 +74,6 @@
 
     <link rel="stylesheet" href="/header.css">
     <link rel="stylesheet" href="/footer.css">
-
-    <script>
-        MathJax = {
-          tex: {
-            inlineMath: [['$', '$'], ['\\(', '\\)']],
-            displayMath: [['$$', '$$'], ['\\[', '\\]']]
-          },
-          svg: {
-            fontCache: 'global'
-          }
-        };
-    </script>
-    <script type="text/javascript" id="MathJax-script" async
-        src="/assets/mathjax-3.2.2/es5/tex-svg.js">
-    </script>
-
 </head>
 <body>
 
@@ -39,13 +81,14 @@
 
     <main class="intro-container">
 
-        <h1>Welcome to BeamBench</h1>
+        <h1>BeamBench: 3D Optical Bench Simulator</h1>
 
         <div class="simulator-preview">
-            <img src="Screenshot.webp" alt="Screenshot of the BeamBench Optical Simulator">
-            <a href="beambench.html" class="play-link" title="Launch BeamBench Simulator">
+            <img src="Screenshot.webp" width="1920" height="1080" fetchpriority="high"
+                alt="BeamBench in use: a glass prism splits white light into a spectrum, and a HeNe laser passes a quarter-wave plate and a polarizing beam splitter, with live detector readings on the right">
+            <a href="beambench.html" class="play-link" title="Launch BeamBench" aria-label="Launch BeamBench">
                 <div class="play-button">
-                    <i class="fas fa-rocket"></i>
+                    <i class="fas fa-rocket" aria-hidden="true"></i>
                 </div>
             </a>
         </div>
@@ -65,42 +108,42 @@
             </p>
         </section>
 
-        <div class="description" style="margin-top: 20px;">
-             <h2 style="text-align:left; border-bottom: 1px solid #eee; padding-bottom: 5px;">About the Simulator</h2>
-            <p>
-                BeamBench is an interactive, browser-based 3D sandbox tool for designing and simulating optical systems. It provides real-time visualization of Gaussian beam propagation and polarization effects, making it ideal for students, educators, and researchers to prototype and understand optical setups.
-            </p>
-        </div>
-
-
-        <h2>Core Principles</h2>
         <div class="description">
             <p>
-                The simulation is built on two fundamental methods used in optical physics: the ABCD matrix formalism for Gaussian beams and Jones calculus for polarization.
-            </p>
-            <p>
-                <b>ABCD Matrix Formalism:</b> This powerful technique describes the propagation of a Gaussian beam through an optical system. The state of the beam at any point is captured by a single complex number, the complex beam parameter $q$. This parameter encodes both the beam's spot size, $w(z)$, and the radius of curvature of its wavefront, $R(z)$. Each optical element (like a lens, mirror, or even free space) is represented by a 2x2 "ABCD" matrix. By multiplying these matrices together, we can accurately trace the evolution of the beam's properties throughout the entire system.
-            </p>
-            <p>
-                <b>Jones Calculus:</b> To model polarization, BeamBench uses Jones calculus. The polarization state of a light beam is represented by a 2-element column vector, the Jones vector, which describes the amplitude and phase of the electric field's horizontal and vertical components. Optical elements that affect polarization, such as polarizers and waveplates, are represented by 2x2 Jones matrices. Applying an element's matrix to an incoming beam's vector precisely calculates the output polarization state.
-            </p>
-            <p>
-                By combining these methods, BeamBench offers a physically accurate and quantitative simulation of complex optical phenomena directly in your browser.
+                <strong>BeamBench</strong> is a free, open-source optical bench that runs in your web browser. Place lasers, lenses, mirrors, prisms, polarization optics and gratings on a 3D table, and see how the beam's size, focus, polarization and colour change as you move them. It is made for students, teachers, and anyone who plans or explains an optical setup. <a href="beambench.html">Open BeamBench</a>, no installation or account needed.
             </p>
         </div>
 
-        <h2>Key Features Overview</h2>
+        <h2>Features</h2>
         <div class="description">
             <ul>
-                <li><strong>Interactive 3D Workspace:</strong> Drag, drop, and manipulate optical components with intuitive on-screen gizmos.</li>
-                <li><strong>Comprehensive Component Library:</strong> Build with sources, lenses, mirrors (flat, curved, dichroic), polarizers, waveplates, beam splitters (PBS), gratings, and more.</li>
-                <li><strong>Accurate Physics Engine:</strong> Simulates Gaussian beam propagation (ABCD matrices) and polarization transformations (Jones calculus).</li>
-                <li><strong>Real-Time Analytics:</strong> Select any component to view detailed readouts of the output beam's intensity, waist size, polarization state, and other key parameters.</li>
-                <li><strong>Save & Load Functionality:</strong> Save your entire optical setup to a file, load it back anytime, and use the undo/redo history to track your changes.</li>
-                <li><strong>Broadband Source Simulation:</strong> Model sources with a defined spectral bandwidth and observe effects like chromatic dispersion from gratings.</li>
+                <li><strong>Build setups in 3D.</strong> Drag components onto the table, then move and rotate them by hand or type exact positions and angles. Works with a mouse, trackpad or touch screen.</li>
+                <li><strong>Follow laser beams.</strong> See where a Gaussian beam focuses and how large it is anywhere along its path, also after mirrors and beam splitters. Set the wavelength, waist, M² and astigmatism, or switch a source to a bundle of geometric rays.</li>
+                <li><strong>Read exact values.</strong> Select any component to see the beam it sends on: radius, wavefront curvature, waist size and position, Rayleigh range, wavelength, relative intensity and polarization. Plot the beam caustic of a source.</li>
+                <li><strong>Explore polarization.</strong> Combine polarizers, half- and quarter-wave plates, Faraday rotators and polarizing beam splitters, and watch the polarization state change along the beam.</li>
+                <li><strong>Model prisms and glass.</strong> Draw any glass shape, such as a prism, wedge or block, and choose its material: N-BK7, N-SF11, fused silica, CaF₂, sapphire and more, your own Sellmeier coefficients, or measured index data. Reflection and refraction follow the Fresnel equations, including total internal reflection. Flat mirrors, beam splitters, polarizers, waveplates and gratings can also get a real glass substrate.</li>
+                <li><strong>See colour and dispersion.</strong> Give a source a bandwidth and watch prisms and diffraction gratings spread it into a spectrum, or separate wavelength bands with dichroic mirrors.</li>
+                <li><strong>Make figures.</strong> Export a to-scale top-view sketch of your setup, add arrows, lines and text, and save it as SVG or PNG for reports, theses and slides.</li>
+                <li><strong>Save and share setups.</strong> Save your bench as a file, open it later or send it to someone else. Every change can be undone.</li>
             </ul>
-            <p>BeamBench runs entirely in your browser using WebGL and Three.js, with no installation required. Launch the simulator using the button above.</p>
-        <p>This web application is still in its beta phase, and we welcome your help in making it better. If you encounter any issues or have suggestions for improvement, please report them on our <a href="https://github.com/visuphy/BeamBench/issues" target="_blank" rel="noopener noreferrer">GitHub Issues page</a>.</p>
+        </div>
+
+        <h2>Components</h2>
+        <div class="description">
+            <ul>
+                <li><strong>Sources:</strong> Gaussian beam (with bandwidth, M² and astigmatism), ray bundle</li>
+                <li><strong>Lenses and mirrors:</strong> thin lens, thick lens, flat, spherical and dichroic mirrors, beam splitters, custom glass shapes</li>
+                <li><strong>Polarization:</strong> polarizer, half-wave, quarter-wave and custom waveplates, Faraday rotator, polarizing beam splitter</li>
+                <li><strong>Apertures and diffraction:</strong> beam block, iris, reflective and transmissive gratings</li>
+                <li><strong>Measurement:</strong> detector, three-point ruler for distances and angles</li>
+            </ul>
+        </div>
+
+        <h2>How it works</h2>
+        <div class="description">
+            <p>BeamBench traces every beam through the setup in 3D. Gaussian beams are propagated with the ABCD matrix method, polarization with Jones calculus, glass surfaces with Snell's law and the Fresnel equations, and the refractive index of glass with the Sellmeier equation. The beam model is paraxial, so BeamBench is meant for learning, planning and quick checks rather than final optical design.</p>
+            <p>BeamBench runs entirely in your browser with WebGL and three.js. Nothing is uploaded: to keep a setup, save it as a file.</p>
+            <p>BeamBench is still in beta. If something looks wrong or you have an idea, please tell us on the <a href="https://github.com/visuphy/BeamBench/issues" target="_blank" rel="noopener noreferrer">GitHub Issues page</a>.</p>
         </div>
 
         <div class="comments-section">
