@@ -539,7 +539,7 @@
     font-size: 11.5px; font-weight: 600; white-space: nowrap; transition: color .12s, background .12s;
   }
   .bb-seg:hover:not(:disabled) { color: var(--text-2); }
-  .bb-seg[aria-checked="true"] { color: var(--text); background: var(--surface-3); box-shadow: 0 1px 2px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.06); }
+  .bb-seg[aria-checked="true"], .bb-seg[aria-pressed="true"] { color: var(--text); background: var(--surface-3); box-shadow: 0 1px 2px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.06); }
   .bb-seg:disabled { cursor: not-allowed; }
   .bb-select {
     -webkit-appearance: none; appearance: none; height: 30px; min-width: 132px; max-width: 100%; padding: 0 30px 0 10px;
@@ -578,6 +578,17 @@
   }
   .bb-axis--x { --axis: var(--axis-x); } .bb-axis--y { --axis: var(--axis-y); } .bb-axis--z { --axis: var(--axis-z); }
   .bb-row--stacked { padding: 6px 0; }
+
+  .profile-toolbar, .profile-toolbar label, .profile-readout {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  }
+  .profile-toolbar { margin: 3px 0 8px; }
+  .profile-toolbar label { color: var(--text-2); font-size: 11.5px; cursor: pointer; }
+  .profile-toolbar .bb-seg { padding: 0 9px; }
+  .profile-chart { display: block; width: 100%; height: auto; border-radius: 9px; cursor: crosshair; }
+  .profile-readout { padding: 8px 1px 4px; font: 11px var(--font-mono); color: var(--text-2); }
+  .profile-readout span:first-child { color: var(--accent); font: 600 11px var(--font-ui); }
+  .profile-readout span:last-child { color: var(--text); }
 
   .bb-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 4px 0 6px; }
   .bb-metric {

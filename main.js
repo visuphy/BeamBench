@@ -31,6 +31,7 @@ import {
 import * as pol from './polarization.js?v=1.1.0';
 import * as Propagation from './propagation.js?v=1.1.0';
 import { alignDroppedElement } from './beam-placement.js?v=1.1.0';
+import { renderDetectorPlot } from './detector-plot.js?v=1.1.0';
 import { DEFAULT_INTENSITY_THRESHOLD_PERCENT } from './ray-sampling.js?v=1.1.0';
 import * as BeamCaustic from './beam-caustic.js?v=1.1.0';
 import * as SetupSketch from './setup-sketch.js?v=1.1.0';
@@ -170,6 +171,7 @@ const _dragPX_THRESH2 = 16;
 /* ========= UI helpers ========= */
 let _recomputePending = false;
 let _sketchRequested = false;
+let updateSelectedPlot = null;
 function doRecompute() {
     if (_recomputePending) return;
     _recomputePending = true;
@@ -189,6 +191,8 @@ function doRecompute() {
             clampToPlaneXZ, refreshAfterRecompute, causticSource, sketchSegments, reportInteractionCount
         });
         if (causticSource) BeamCaustic.update(causticPaths);
+        // The rest of the Inspector is debounced. Keep the plot live while dragging.
+        if (updateSelectedPlot) updateSelectedPlot(meterLastInfo.get(tcontrols.object?.userData?.element?.id)?.profile);
         if (sketchSegments) SetupSketch.open(Sources.sources, elements, sketchSegments);
     });
 }
@@ -1399,6 +1403,7 @@ function inspectorKey(selObj) {
 }
 
 function refreshSelectedUI() {
+    updateSelectedPlot = null;
     const selObj = tcontrols.object;
     syncGizmoInputs(selObj);
     syncViewToggles();
@@ -1715,12 +1720,13 @@ function renderSurfaceHits(faces, fresnel) {
 
 function renderOutput(info, tag) {
     const isMeter = tag?.type === 'multimeter';
+    if (isMeter && info.profile?.spots.length) updateSelectedPlot = renderDetectorPlot(insp, tag, info.profile);
     const section = insp.addFolder(isMeter ? 'Detector reading' : 'Output beam');
     if (info.branchLimitReached) section.addNote('Branch limit reached. This reading may be incomplete.');
     const multiple = isMeter && info.contributions > 1;
     if (multiple) {
         section.badge(`${info.contributions} contributions`);
-        section.addNote('Intensity sums all arrivals without interference. Beam properties, polarization and alignment refer to the strongest individual contribution.', 'muted');
+        section.addNote('The profile and total intensity add all arrivals without interference. Beam properties, polarization and alignment describe the strongest contribution.', 'muted');
     }
     const metrics = section.addMetrics();
     const fixed = (value, digits) => Number.isFinite(value) ? value.toFixed(digits) : "—";

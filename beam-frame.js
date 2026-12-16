@@ -32,3 +32,24 @@ export function buildTransverseBasis(dir, preferredUp = WORLD_UP){
   const v = new THREE.Vector3().crossVectors(u, k).normalize();
   return { k, u, v };
 }
+
+// Project a transverse 1/e² radius ellipse onto a plane with orthonormal
+// axes ex and ey. The determinant gives the squared product of the radii.
+export function projectBeamEllipse(width, direction, normal, ex, ey) {
+  const cosine = normal.dot(direction);
+  if (!cosine) return null;
+  const circular = typeof width === 'number';
+  const xx = circular ? width * width : width.xx;
+  const xy = circular ? 0 : width.xy;
+  const yy = circular ? xx : width.yy;
+  const { v, u } = buildTransverseBasis(direction, circular ? WORLD_UP : width.up);
+  v.addScaledVector(direction, -v.dot(normal) / cosine);
+  u.addScaledVector(direction, -u.dot(normal) / cosine);
+  const vx = v.dot(ex), vy = v.dot(ey), ux = u.dot(ex), uy = u.dot(ey);
+  return {
+    xx: xx * vx * vx + 2 * xy * vx * ux + yy * ux * ux,
+    xy: xx * vx * vy + xy * (vx * uy + ux * vy) + yy * ux * uy,
+    yy: xx * vy * vy + 2 * xy * vy * uy + yy * uy * uy,
+    det: Math.max(0, xx * yy - xy * xy) / (cosine * cosine)
+  };
+}

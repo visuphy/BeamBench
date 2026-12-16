@@ -7,7 +7,8 @@
 import * as THREE from 'three';
 import { AstigmaticBeam, Complex, abcd, refractQ, jNorm, parseJonesComponent } from './optics.js?v=1.1.0';
 import { buildRibbon } from './ribbon.js?v=1.1.0';
-import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
+import { buildTransverseBasis, projectBeamEllipse } from './beam-frame.js?v=1.1.0';
+import { createDetectorProfile, addDetectorHit } from './detector-profile.js?v=1.1.0';
 import * as pol from './polarization.js?v=1.1.0';
 import { shapeIndex } from './dispersion.js?v=1.1.0';
 import { pointInPolygon } from './shape-geometry.js?v=1.1.0';
@@ -89,17 +90,11 @@ function gaussianIrisTransmission(radius, width, offset, normal, direction){
 
   // Project the beam ellipse along the propagation direction onto the iris.
   // Its principal radii are the square roots of the projected matrix's eigenvalues.
-  const { v, u } = buildTransverseBasis(direction, circular ? WORLD_UP : width.up);
   const { v: ex, u: ey } = buildTransverseBasis(normal);
-  v.addScaledVector(direction, -v.dot(normal) / cosine);
-  u.addScaledVector(direction, -u.dot(normal) / cosine);
-  const vx = v.dot(ex), vy = v.dot(ey), ux = u.dot(ex), uy = u.dot(ey);
-  const a = xx * vx * vx + 2 * xy * vx * ux + yy * ux * ux;
-  const b = xx * vx * vy + xy * (vx * uy + ux * vy) + yy * ux * uy;
-  const c = xx * vy * vy + 2 * xy * vy * uy + yy * uy * uy;
+  const { xx: a, xy: b, yy: c, det } = projectBeamEllipse(width, direction, normal, ex, ey);
   const angle = 0.5 * Math.atan2(2 * b, a - c);
   const wide = Math.sqrt((a + c + Math.hypot(a - c, 2 * b)) / 2);
-  const narrow = Math.sqrt(Math.max(0, xx * yy - xy * xy)) / (wide * Math.abs(cosine));
+  const narrow = Math.sqrt(det) / wide;
   const x = offset.dot(ex) * Math.cos(angle) + offset.dot(ey) * Math.sin(angle);
   const y = offset.dot(ey) * Math.cos(angle) - offset.dot(ex) * Math.sin(angle);
 
@@ -1485,8 +1480,11 @@ export function recompute(context) {
         const lambdaNm = getPathLambda(path) * 1e9;
 
         // Detector power adds incoherently across rays, wavelengths and paths.
-        // Keep a single real beam for the profile, alignment and Jones readouts.
+        // The map includes every arrival. Scalar beam properties stay tied to one real beam.
         const previous = meterLastInfo.get(el.id);
+        const profile = previous?.profile ?? createDetectorProfile(el.mesh);
+        const width = widthFor(path);
+        addDetectorHit(profile, hit.point, path.dir, width, metrics.Irel, path.beamModel === 'rays');
         const total = (previous?.Irel ?? 0) + metrics.Irel;
         const count = (previous?.contributions ?? 0) + Number(metrics.Irel > 0);
         const strongest = !previous || metrics.Irel > previous.peakIrel ||
@@ -1497,12 +1495,13 @@ export function recompute(context) {
         }) : previous;
         reading.Irel = total;
         reading.contributions = count;
+        reading.profile = profile;
         meterLastInfo.set(el.id, reading);
         // continue propagation straight through (no change to q or J)
         path.lastHit = hit.object;
         path.pts.push(path.pos.clone());
         path.dirs.push(path.dir.clone());
-        path.widths.push(widthFor(path));
+        path.widths.push(width);
         path.amps.push( jNorm(path.J) / path.Jnorm );
         continue; // next step
       }
