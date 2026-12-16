@@ -89,8 +89,11 @@ export function buildRibbon(points, dirs, widths, amps, beamWidthScale=120, base
   geo.setAttribute('color',    new THREE.Float32BufferAttribute(cols,3));
   geo.computeVertexNormals();
 
-  return new THREE.Mesh(
+  const ribbon = new THREE.Mesh(
     geo,
     new THREE.MeshBasicMaterial({ vertexColors:true, transparent:true, opacity:0.9, side:THREE.FrontSide })
   );
+  // Keep the sampled centreline for placement without raycasting every triangle.
+  ribbon.userData.beamPath = { points, widths, amps, scale };
+  return ribbon;
 }

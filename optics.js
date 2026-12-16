@@ -117,6 +117,16 @@ export class AstigmaticBeam {
     return new AstigmaticBeam(flip(this.position), flip(this.slope));
   }
 
+  stretchTangential(m, shear = 0){
+    // Positions transform by [[m, 0], [shear, 1]]. Slopes transform by its
+    // inverse transpose so a narrower beam has a larger angular spread.
+    const p = this.position, s = this.slope;
+    return new AstigmaticBeam(
+      new C2(p.a.mul(m), p.b.mul(m), p.c.add(p.a.mul(shear)), p.d.add(p.b.mul(shear))),
+      new C2(s.a.add(s.c.mul(-shear)).mul(1/m), s.b.add(s.d.mul(-shear)).mul(1/m), s.c, s.d)
+    );
+  }
+
   focus(powerX, powerY){
     const p = this.position, s = this.slope;
     return new AstigmaticBeam(p, new C2(
@@ -144,6 +154,21 @@ export function abcd(q, A,B,C,D){
   const Cq = Complex.from(C).mul(q);
   const den = Cq.add(D);
   return num.div(den);
+}
+
+// Paraxial refraction in the tangential/sagittal frame. The signed radius
+// is measured along propagation, with infinity denoting a planar face.
+export function refractQ(q, n1, n2, radius = Infinity, cosI = 1, cosT = 1){
+  if (n1 === n2) return q;
+  const eta = n1 / n2;
+  const power = (cosT - eta * cosI) / radius;
+  if (cosI === cosT) return abcd(q, 1, 0, -power, eta);
+  const beam = q instanceof AstigmaticBeam ? q : AstigmaticBeam.fromQ(q);
+  // The footprint on the interface is common to both beams. Project it
+  // onto the outgoing transverse plane and apply the two surface powers.
+  return beam.transform(1, 0, 0, eta)
+    .stretchTangential(cosT / cosI)
+    .focus(power / (cosT * cosT), power);
 }
 
 // norm of Jones vector

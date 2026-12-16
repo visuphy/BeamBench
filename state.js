@@ -5,6 +5,7 @@
 
 // state.js — Manages history (undo/redo) and save/load functionality.
 import * as THREE from 'three';
+import { DEFAULT_INTENSITY_THRESHOLD_PERCENT } from './ray-sampling.js?v=1.1.0';
 
 const history = [];
 let historyIndex = -1;
@@ -39,9 +40,10 @@ export function init(context) {
         reader.onload = (e) => {
             try {
                 const state = JSON.parse(e.target.result);
-                restoreState(state);
-                // Make the loaded state an undoable step. restoreState keeps its guard up for a moment,
-                // which made pushHistory() a no-op here, so later edits could not be undone back to the file.
+                const previous = restoreState(state);
+                // Include unsaved edits since the last history entry in the undo target.
+                if (historyIndex < 0) historyIndex = 0;
+                history[historyIndex] = previous;
                 recordHistory();
                 notify('ok', `Loaded ${file.name}`);
             } catch (error) {
@@ -49,6 +51,7 @@ export function init(context) {
                 console.error(error);
             }
         };
+        reader.onerror = () => notify('error', 'Could not read the selected setup.');
         reader.readAsText(file);
         fileInput.value = ''; // Reset input so the same file can be loaded again
     });
@@ -91,6 +94,7 @@ function captureState() {
     const state = {
         params: {
             beamWidthScale: _context.params.beamWidthScale,
+            intensityThresholdPercent: _context.params.intensityThresholdPercent ?? DEFAULT_INTENSITY_THRESHOLD_PERCENT,
             showGrid: _context.params.showGrid,
             showLabels: _context.params.showLabels,
             labelFontSize: _context.params.labelFontSize
@@ -132,17 +136,66 @@ function captureState() {
     return state;
 }
 
-/**
- * Restores the simulation to a previously captured state.
- * @param {object} state - A state object created by captureState.
- */
-function restoreState(state) {
-    if (!state) return;
-    isRestoringState = true;
+// Validate the full setup and build detached components before touching the live scene.
+function prepareState(state) {
+    const vector = (v, size) => Array.isArray(v) && v.length === size && v.every(Number.isFinite);
+    const object = v => v && typeof v === 'object' && !Array.isArray(v);
+    if (!Array.isArray(state?.sources) || !Array.isArray(state.elements) ||
+        (state.params != null && !object(state.params))) throw new Error('Invalid BeamBench setup');
+    const threshold = state.params?.intensityThresholdPercent;
+    if (threshold !== undefined && (!Number.isFinite(threshold) || threshold < 0)) {
+        throw new Error('Invalid intensity threshold');
+    }
+    for (const key of ['beamWidthScale', 'labelFontSize']) {
+        if (state.params?.[key] !== undefined && !Number.isFinite(state.params[key])) {
+            throw new Error('Invalid display scale');
+        }
+    }
+    for (const item of [...state.sources, ...state.elements]) {
+        if (!object(item?.props) || !vector(item.position, 3) || !vector(item.quaternion, 4) ||
+            (item.scale != null && !vector(item.scale, 3))) throw new Error('Invalid object or transform');
+        if (item.props.label != null && typeof item.props.label !== 'string') throw new Error('Invalid label');
+    }
+    if (state.ruler != null && !['p1', 'p2', 'p3'].every(k => vector(state.ruler[k], 3))) {
+        throw new Error('Invalid ruler');
+    }
+    for (const { type } of state.elements) {
+        if (typeof type !== 'string' || !Object.hasOwn(_context.recreateFuncs, type) ||
+            typeof _context.recreateFuncs[type] !== 'function') {
+            throw new Error(`Unsupported component: ${type}`);
+        }
+    }
+    return state.elements.map(({ type, props }) => {
+        const element = _context.recreateFuncs[type](structuredClone(props));
+        if (!element?.mesh) throw new Error(`Could not create ${type}`);
+        return element;
+    });
+}
 
+function restoreState(state) {
+    const components = prepareState(state);
+    const previous = captureState();
+    isRestoringState = true;
+    try {
+        applyState(state, components);
+        return previous;
+    } catch (error) {
+        // A failure while attaching a component must not leave a partial setup.
+        applyState(previous, prepareState(previous));
+        throw error;
+    } finally {
+        isRestoringState = false;
+    }
+}
+
+function applyState(state, components) {
     // Restore global parameters
+    _context.params.intensityThresholdPercent = state.params?.intensityThresholdPercent ?? DEFAULT_INTENSITY_THRESHOLD_PERCENT;
+    _context.intensityThresholdController?.updateDisplay();
     if (state.params) {
-        Object.assign(_context.params, state.params);
+        for (const key of ['beamWidthScale', 'showGrid', 'showLabels', 'labelFontSize']) {
+            if (Object.hasOwn(state.params, key)) _context.params[key] = state.params[key];
+        }
         _context.beamWidthScaleController?.updateDisplay();
         _context.showGridController?.updateDisplay();
         _context.showLabelsController?.updateDisplay();
@@ -169,18 +222,18 @@ function restoreState(state) {
             position: new THREE.Vector3().fromArray(sState.position),
         });
         newSource.group.quaternion.fromArray(sState.quaternion);
-        Object.assign(newSource.props, sState.props);
+        Object.assign(newSource.props, structuredClone(sState.props));
         newSource.lastEdited = sState.lastEdited;
         if (sState.scale) newSource.group.scale.fromArray(sState.scale);
         _context.syncSourceW0ZR(newSource);
     });
 
     // Re-create elements
-    state.elements.forEach(eState => {
-        const newEl = _context.recreateFuncs[eState.type](eState.props);
+    state.elements.forEach((eState, index) => {
+        const newEl = components[index];
         if (newEl) {
             if (newEl.type === 'grating') {
-                newEl.props.visibleOrders = eState.props.visibleOrders || {};
+                newEl.props.visibleOrders = { ...eState.props.visibleOrders };
             }
             _context.copySubstrateProps?.(newEl, eState.props);
             const newPos = new THREE.Vector3().fromArray(eState.position);
@@ -222,8 +275,6 @@ function restoreState(state) {
     _context.refreshLabels();
     _context.clearSelection();
     _context.doRecompute();
-
-    setTimeout(() => { isRestoringState = false; }, 50);
 }
 
 /**
@@ -234,7 +285,6 @@ export function pushHistory() {
     recordHistory();
 }
 
-// Records unconditionally. Used right after loading a file, while the restore guard is still up.
 function recordHistory() {
     if (historyIndex < history.length - 1) {
         history.splice(historyIndex + 1);
@@ -265,8 +315,8 @@ export function resetHistory() {
  */
 export function undo() {
     if (historyIndex > 0) {
+        restoreState(history[historyIndex - 1]);
         historyIndex--;
-        restoreState(history[historyIndex]);
         historyChanged();
     }
 }
@@ -276,8 +326,8 @@ export function undo() {
  */
 export function redo() {
     if (historyIndex < history.length - 1) {
+        restoreState(history[historyIndex + 1]);
         historyIndex++;
-        restoreState(history[historyIndex]);
         historyChanged();
     }
 }

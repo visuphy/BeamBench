@@ -19,7 +19,7 @@ import * as State from './state.js?v=1.1.0';
 import * as Sources from './sources.js?v=1.1.0';
 import {
   clampToPlaneXZ,
-  makeLens, makeThickLens, makeMirror, makeMultimeter,
+  makeLens, validFocalLength, makeThickLens, makeMirror, makeMultimeter,
   makePolarizer, makeWaveplate, makeFaraday,
   makeBeamSplitter, makeBeamBlock, makeIris, makeGrating,
   updateElementLabel,
@@ -30,6 +30,8 @@ import {
 } from './elements.js?v=1.1.0';
 import * as pol from './polarization.js?v=1.1.0';
 import * as Propagation from './propagation.js?v=1.1.0';
+import { alignDroppedElement } from './beam-placement.js?v=1.1.0';
+import { DEFAULT_INTENSITY_THRESHOLD_PERCENT } from './ray-sampling.js?v=1.1.0';
 import * as BeamCaustic from './beam-caustic.js?v=1.1.0';
 import * as SetupSketch from './setup-sketch.js?v=1.1.0';
 import * as ShapeEditor from './shape-editor.js?v=1.1.0';
@@ -151,6 +153,7 @@ const polGroup = pol.createPolGroup(scene);
 const params = {
     maxSegments: 60,
     unlimitedInteractions: true,
+    intensityThresholdPercent: DEFAULT_INTENSITY_THRESHOLD_PERCENT,
     beamWidthScale: 1,
     showPolarization: true,
     showGrid: true,
@@ -182,7 +185,7 @@ function doRecompute() {
             sources: Sources.sources, elements, params,
             beamGroup, polGroup, tcontrols,
             ribbonMeshes, gratingLastInfo, meterLastInfo, elementLastInfo,
-            addSource: Sources.addSource, removeSourceByGroup: Sources.removeSourceByGroup, syncSourceW0ZR: Sources.syncSourceW0ZR,
+            syncSourceW0ZR: Sources.syncSourceW0ZR,
             clampToPlaneXZ, refreshAfterRecompute, causticSource, sketchSegments, reportInteractionCount
         });
         if (causticSource) BeamCaustic.update(causticPaths);
@@ -262,7 +265,7 @@ function clampThickLensSizeToR(mesh, R1, R2) {
 
 /* ========= App shell ========= */
 Shell.initShell({
-    onSpawnAt: (type, x, y) => spawnAt(type, screenToWorldOnXZ(x, y)),
+    onSpawnAt: dropComponent,
     onSpawnCenter: type => spawnAtViewCenter(type),
     onOpen: () => State.loadState(),
     onSave: saveSetup,
@@ -354,6 +357,12 @@ function toggleParam(key) {
 const scenePanel = new Panel(document.getElementById('pane-scene'), { key: 'scene' });
 
 const fTrace = scenePanel.addFolder('Ray tracing');
+const intensityThresholdController = live(
+    fTrace.add(params, 'intensityThresholdPercent').min(0).name('Intensity threshold (%)'),
+    doRecompute
+);
+intensityThresholdController.hint('Applies to tracing and display. Set to 0 to disable the cutoff.');
+intensityThresholdController.title('Minimum relative intensity per ray or spectral sample. Beams below this limit cannot reach a detector.');
 const unlimitedInteractions = live(fTrace.add(params, "unlimitedInteractions").name("Unlimited interactions"), () => {
     interactionLimit.disable(params.unlimitedInteractions);
     doRecompute();
@@ -373,13 +382,13 @@ interactionUsage.append(
 );
 fTrace.addNode(interactionUsage);
 
-function reportInteractionCount(count, limit) {
+function reportInteractionCount(count, limit, branchLimitReached) {
     const limited = Number.isFinite(limit) && limit > 0;
     const reached = limited && count >= limit;
     const near = limited && count >= limit * 0.8;
-    const status = reached ? 'reached' : near ? 'near' : '';
+    const status = reached || branchLimitReached ? 'reached' : near ? 'near' : '';
     const note = reached ? ' · limit reached' : near ? ' · near limit' : '';
-    const text = `${count} / ${limited ? limit : '∞'}`;
+    const text = `${count} / ${limited ? limit : '∞'}` + (branchLimitReached ? ' · branch limit' : '');
     if (interactionCount.value !== text + note) interactionCount.value = text + note;
     interactionUsage.dataset.status = status;
     interactionBar.style.width = limited ? `${Math.min(100, (count / limit) * 100).toFixed(1)}%` : `${Math.min(100, count * 4)}%`;
@@ -417,19 +426,20 @@ fCamera.addButtons([
 syncViewToggles();
 
 /* ========= Drag & Drop Palette ========= */
-function screenToWorldOnXZ(clientX, clientY) {
-    const rc = new THREE.Raycaster();
-    const rect = renderer.domElement.getBoundingClientRect();
-    const x = ((clientX - rect.left) / rect.width) * 2 - 1;
-    const y = -((clientY - rect.top) / rect.height) * 2 + 1;
-    rc.setFromCamera({ x, y }, camera);
+function tablePoint(ray) {
     const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
     const hit = new THREE.Vector3();
-    return rc.ray.intersectPlane(plane, hit) ? hit : new THREE.Vector3(0, 0, 0);
+    return ray.intersectPlane(plane, hit) ?? hit;
 }
 
-function spawnAt(type, pos) {
+function dropComponent(type, clientX, clientY) {
+    const { ray } = _raycasterFromEvent({ clientX, clientY });
+    spawnAt(type, tablePoint(ray), ray);
+}
+
+function spawnAt(type, pos, dropRay = null) {
     pos = pos || new THREE.Vector3(0, 0, 0);
+    const place = el => addElement(el, pos, { dropRay }).mesh;
     let newObject = null; // Store the mesh/group to select
 
     switch (type) {
@@ -442,45 +452,45 @@ function spawnAt(type, pos) {
             newObject = raysSrc.group;
             break;
         case 'lens': 
-            newObject = addElement(makeLens({ f: 1.0 }), pos).mesh; 
+            newObject = place(makeLens({ f: 1.0 }));
             break;
         case 'thickLens':
-            newObject = addElement(makeThickLens({ R1: 0.05, R2: -0.05, n: 1.5, thickness: 0.004 }), pos).mesh;
+            newObject = place(makeThickLens({ R1: 0.05, R2: -0.05, n: 1.5, thickness: 0.004 }));
             break;
         case 'mirror': 
-            newObject = addElement(makeMirror({ flat: true, R: 2.0, refl: 1.0 }), pos).mesh; 
+            newObject = place(makeMirror({ flat: true, R: 2.0, refl: 1.0 }));
             break;
         case 'polarizer': 
-            newObject = addElement(makePolarizer({ axisDeg: 0 }), pos).mesh; 
+            newObject = place(makePolarizer({ axisDeg: 0 }));
             break;
         case 'waveplate': 
-            newObject = addElement(makeWaveplate({ type: 'HWP', delta: Math.PI }), pos).mesh; 
+            newObject = place(makeWaveplate({ type: 'HWP', delta: Math.PI }));
             break;
         case 'faraday': 
-            newObject = addElement(makeFaraday({ phiDeg: 45 }), pos).mesh; 
+            newObject = place(makeFaraday({ phiDeg: 45 }));
             break;
         case 'pbs': 
-            newObject = addElement(makeBeamSplitter({ R: 0.5, polarizing: false, polTransmit: 'Vertical' }), pos).mesh; 
+            newObject = place(makeBeamSplitter({ R: 0.5, polarizing: false, polTransmit: 'Vertical' }));
             break;
         case 'beamblock': 
-            newObject = addElement(makeBeamBlock(), pos).mesh; 
+            newObject = place(makeBeamBlock());
             break;
         case 'iris':
-            newObject = addElement(makeIris(), pos).mesh;
+            newObject = place(makeIris());
             break;
         case 'grating':
             const el = makeGrating({ mode: 'reflective', d_um: 1.0, orders: 1 });
             el.props.visibleOrders = {};
-            newObject = addElement(el, pos).mesh;
+            newObject = place(el);
             break;
         case 'multimeter': 
-            newObject = addElement(makeMultimeter(), pos).mesh; 
+            newObject = place(makeMultimeter());
             break;
         case 'customShape':
             // Draw first; the element is added only when the outline is confirmed.
             ShapeEditor.open({}, shape => {
-                const el = addElement(makeCustomShape(customShapeProps(shape)), pos);
-                _toggleSelection(el.mesh, false);
+                const mesh = place(makeCustomShape(customShapeProps(shape)));
+                _toggleSelection(mesh, false);
                 refreshSelectedUI();
             });
             break;
@@ -511,7 +521,7 @@ renderer.domElement.addEventListener('dragover', e => { e.preventDefault(); e.da
 renderer.domElement.addEventListener('drop', e => {
     e.preventDefault();
     const type = e.dataTransfer.getData('text/plain');
-    if (type) spawnAt(type, screenToWorldOnXZ(e.clientX, e.clientY));
+    if (type) dropComponent(type, e.clientX, e.clientY);
 });
 
 // Click-to-place: drop at the center of the unobstructed part of the view, nudged off existing parts.
@@ -522,7 +532,8 @@ function spawnAtViewCenter(type) {
     const left = Math.max(canvasRect.left, libraryRect.right);
     const right = Shell.isInspectorVisible() ? Math.min(canvasRect.right, inspectorRect.left) : canvasRect.right;
     const x = right > left ? (left + right) / 2 : canvasRect.left + canvasRect.width / 2;
-    const pos = screenToWorldOnXZ(x, canvasRect.top + canvasRect.height / 2);
+    const { ray } = _raycasterFromEvent({ clientX: x, clientY: canvasRect.top + canvasRect.height / 2 });
+    const pos = tablePoint(ray);
     const occupied = [...elements.map(el => el.mesh.position), ...Sources.sources.map(src => src.group.position)];
     for (let i = 0; i < 16 && occupied.some(p => p.distanceTo(pos) < 0.007); i++) pos.x += 0.01;
     spawnAt(type, pos);
@@ -754,7 +765,7 @@ function getSelectionInfo() {
 // Initialize Sources module
 Sources.init({ scene, selectable, tcontrols, doRecompute, refreshAfterRecompute, applyLabelAppearance, State });
 
-function addElement(el, pos, { recordHistory = true } = {}) {
+function addElement(el, pos, { recordHistory = true, dropRay = null } = {}) {
     elements.push(el);
     selectable.push(el.mesh);
     scene.add(el.mesh);
@@ -771,6 +782,7 @@ function addElement(el, pos, { recordHistory = true } = {}) {
         refreshThickLensVisual(el);
     }
     refreshSubstrate(el);
+    if (dropRay) alignDroppedElement(el, ribbonMeshes, dropRay);
     tcontrols.attach(el.mesh);
     if (el.ugi?.handle) { ugiPickables.push(el.ugi.handle); }
 
@@ -1704,18 +1716,24 @@ function renderSurfaceHits(faces, fresnel) {
 function renderOutput(info, tag) {
     const isMeter = tag?.type === 'multimeter';
     const section = insp.addFolder(isMeter ? 'Detector reading' : 'Output beam');
+    if (info.branchLimitReached) section.addNote('Branch limit reached. This reading may be incomplete.');
+    const multiple = isMeter && info.contributions > 1;
+    if (multiple) {
+        section.badge(`${info.contributions} contributions`);
+        section.addNote('Intensity sums all arrivals without interference. Beam properties, polarization and alignment refer to the strongest individual contribution.', 'muted');
+    }
     const metrics = section.addMetrics();
     const fixed = (value, digits) => Number.isFinite(value) ? value.toFixed(digits) : "—";
     const AXIS_NAMES = { T: 'Tangential', S: 'Sagittal', H: 'Horizontal', V: 'Vertical' };
     const axes = info.astigmatismAxes ?? ['T', 'S'];
-    let intensityText = Number.isFinite(info.Irel) ? info.Irel.toFixed(3) : "—";
-    if (intensityText === "0.000" && info.Irel > 0) intensityText = info.Irel.toExponential(2);
+    const intensityText = value => value > 0 && value < 0.001 ? value.toExponential(2) : fixed(value, 3);
     const formatWaist = position => {
         const xyz = position?.toArray();
         return xyz?.every(Number.isFinite) ? xyz.map(v => (Math.abs(v) < 5e-4 ? 0 : v).toFixed(3)).join(', ') : "—";
     };
 
-    metrics.add('I', { label: 'Relative intensity', value: intensityText, wide: true, bar: Number.isFinite(info.Irel) ? Math.min(1, info.Irel) : 0 });
+    metrics.add('I', { label: multiple ? 'Total relative intensity' : 'Relative intensity', value: intensityText(info.Irel), wide: true, bar: Number.isFinite(info.Irel) ? Math.min(1, info.Irel) : 0 });
+    if (multiple) metrics.add('peak', { label: 'Strongest contribution', value: intensityText(info.peakIrel), wide: true });
     if (info.mirrorFocalLengths_mm) {
         metrics.add('f', { label: 'Focal length', tags: ['T', 'S'], unit: 'mm', value: info.mirrorFocalLengths_mm.map(f => fixed(f, 3)) });
     }
@@ -1887,9 +1905,33 @@ function renderElementInspector(selObj) {
     }
 
     if (type === "lens" && e) {
-        ui.f_mm = e.props.f * 1e3;
-        live(elFolder.add(ui, "f_mm", -10000, 10000, 0.1).name("Focal length f (mm)"),
-            v => { e.props.f = Number(v) * 1e-3; updateElementLabel(e); GizmoUI.correctLabelScale(e.mesh, params.labelFontSize); doRecompute(); });
+        let committed = e.props.f;
+        ui.f_mm = committed * 1e3;
+        const applyFocalLength = f => {
+            e.props.f = f;
+            updateElementLabel(e);
+            GizmoUI.correctLabelScale(e.mesh, params.labelFontSize);
+            doRecompute();
+        };
+        const ctrl = elFolder.add(ui, "f_mm", -10000, 10000, 0.1).name("Focal length f (mm)")
+            .onChange(v => {
+                const f = Number(v) * 1e-3;
+                if (validFocalLength(f)) applyFocalLength(f);
+            })
+            .onFinishChange(v => {
+                const f = Number(v) * 1e-3;
+                if (!validFocalLength(f)) {
+                    ui.f_mm = committed * 1e3;
+                    ctrl.updateDisplay();
+                    applyFocalLength(committed);
+                    Shell.toast('Focal length cannot be zero. The previous value was restored.', { tone: 'warn' });
+                    return;
+                }
+                committed = f;
+                applyFocalLength(f);
+                refreshAfterRecompute();
+                State.pushHistory();
+            });
     }
 
     // Thick Lens
@@ -2317,7 +2359,7 @@ State.init({
     notify: (tone, message) => Shell.toast(message, { tone }),
     onHistoryChange: () => Shell.setHistoryState({ canUndo: State.canUndo(), canRedo: State.canRedo() }),
     Ruler, GizmoUI,
-    beamWidthScaleController, showGridController, showLabelsController, labelFontSizeController,
+    beamWidthScaleController, intensityThresholdController, showGridController, showLabelsController, labelFontSizeController,
     recreateFuncs, refreshMirrorVisual, refreshThickLensVisual, refreshSubstrate, copySubstrateProps
 });
 

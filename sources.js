@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 import { updateObjectLabel } from './elements.js?v=1.1.0';
 import { parseJonesComponent } from './optics.js?v=1.1.0';
+import { sampleRayDisk } from './ray-sampling.js?v=1.1.0';
 
 // Module-level context, initialized from main.js
 let scene, selectable, tcontrols;
@@ -109,25 +110,8 @@ function refreshSourceVisual(src) {
     if (updateObjectLabel(src.group, text)) applyLabelAppearance?.(src.group);
 }
 
-function _countDiskRays(apertureRadiusM, spacingM) {
-    const r = Math.max(0, Number(apertureRadiusM));
-    const s = Math.max(1e-9, Number(spacingM));
-    if (r <= 0) return 1;
-
-    let count = 0;
-    for (let y = -r; y <= r + 1e-12; y += s) {
-        for (let x = -r; x <= r + 1e-12; x += s) {
-            if ((x * x + y * y) <= (r * r + 1e-15)) count++;
-        }
-    }
-    return Math.max(1, count);
-}
-
 function getDerivedRayCount(src) {
-    if (!src?.props) return 1;
-    const r = Math.max(0, Number(src.props.rays_aperture_radius_mm ?? 1.0)) * 1e-3;
-    const s = Math.max(1, Number(src.props.rays_spacing_um ?? 600)) * 1e-6;
-    return _countDiskRays(r, s);
+    return src?.props ? sampleRayDisk(src.props).offsets.length : 1;
 }
 
 function addSource({ position = new THREE.Vector3(0, 0, -0.04), yawRad = 0, mode = 'gaussian', recordHistory = true } = {}) {
@@ -208,13 +192,18 @@ function removeSourceByGroup(group) {
     sources.splice(i, 1);
 }
 
-function syncSourceW0ZR(src) {
+function sourceWavelength(src) {
+    return src.props.wavelength_nm * 1e-9 / (src.mediumIndex ?? 1);
+}
+
+function syncSourceW0ZR(src, mediumIndex = src.mediumIndex ?? 1) {
     _sanitizeSourceProps(src);
+    src.mediumIndex = mediumIndex;
     const p = src.props;
 
     if (p.beamMode === 'gaussian') {
         const m2 = Math.max(1.0, p.M2 ?? 1.0);
-        const wavelengthM = p.wavelength_nm * 1e-9;
+        const wavelengthM = sourceWavelength(src);
         if (src.lastEdited === 'w0') {
             const w0 = Math.max(1e-9, p.waist_w0_um * 1e-6);
             p.rayleigh_mm = (Math.PI * w0 * w0 / wavelengthM) / m2 * 1e3;
@@ -354,13 +343,13 @@ function buildSourceUI(root, src, live, ui) {
     const astigDerived = { zRH: 0, zRV: 0 };
     for (const [key, label] of [['zRH', 'Horizontal Rayleigh range (mm)'], ['zRV', 'Vertical Rayleigh range (mm)']]) {
         const ctrl = profile.add(astigDerived, key).name(label).readonly();
-        ctrl.title('π·w₀² / (λ·M²) for this axis');
+        ctrl.title('π·n·w₀² / (λ₀·M²) for this axis in the source medium');
         gaussianCtrls.push(ctrl);
         astigCtrls.push(ctrl);
     }
     function refreshAstigDerived() {
         const p = src.props;
-        const lambda = Math.max(1e-12, Number(p.wavelength_nm) * 1e-9);
+        const lambda = sourceWavelength(src);
         const m2 = Math.max(1, Number(p.M2) || 1);
         const zR = waistUm => (Math.PI * (waistUm * 1e-6) ** 2 / lambda / m2) * 1e3;
         astigDerived.zRH = Number(zR(p.waistH_um).toPrecision(6));
@@ -421,7 +410,9 @@ function buildSourceUI(root, src, live, ui) {
     raysCtrls.push(derivedCtrl);
 
     function refreshDerivedRays() {
-        derivedObj.rays_count = getDerivedRayCount(src);
+        const { offsets, sampled } = sampleRayDisk(src.props);
+        derivedObj.rays_count = offsets.length;
+        derivedCtrl.hint(sampled ? 'Sampled grid · per wavelength and direction' : '');
         derivedCtrl.updateDisplay();
     }
 
@@ -442,11 +433,11 @@ function buildSourceUI(root, src, live, ui) {
 
     const bandwidthCtrl = live(
         spectrum.add(ui, "bandwidth_nm", 0, 2000, 1).name("Bandwidth (nm)"),
-        v => { src.props.bandwidth_nm = Math.max(0, Number(v)); doRecompute(); }
+        v => { src.props.bandwidth_nm = Math.max(0, Number(v)); refreshDerivedRays(); doRecompute(); }
     );
     const specSamplesCtrl = live(
         spectrum.add(ui, "specSamples", 1, 31, 1).name("Spectral samples"),
-        v => { src.props.specSamples = Math.max(1, Math.floor(Number(v))); doRecompute(); }
+        v => { src.props.specSamples = Math.max(1, Math.floor(Number(v))); refreshDerivedRays(); doRecompute(); }
     );
 
     const intensityCtrl = live(
@@ -462,11 +453,11 @@ function buildSourceUI(root, src, live, ui) {
     );
     const forwardCtrl = live(
         power.add(ui, "forward_cm", 0, 2000, 10).name("Forward path (cm)"),
-        v => { src.props.forward_cm = Math.max(0, Number(v)); doRecompute(); }
+        v => { src.props.forward_cm = Math.max(0, Number(v)); refreshDerivedRays(); doRecompute(); }
     );
     const backwardCtrl = live(
         power.add(ui, "backward_cm", 0, 2000, 10).name("Backward path (cm)"),
-        v => { src.props.backward_cm = Math.max(0, Number(v)); doRecompute(); }
+        v => { src.props.backward_cm = Math.max(0, Number(v)); refreshDerivedRays(); doRecompute(); }
     );
 
     const polPresetCtrl = polarization.add(ui, "polPreset", ["Linear X", "Linear Y", "+45°", "-45°", "RHC", "LHC", "Custom"]).name("Preset")

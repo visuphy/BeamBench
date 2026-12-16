@@ -5,7 +5,7 @@
 
 // elements.js — Three.js optics elements, labels, and helpers
 import * as THREE from 'three';
-import { Complex, Rtheta, MWaveplate, MPol, jNorm, abcd } from './optics.js?v=1.1.0';
+import { Complex, Rtheta, MWaveplate, MPol, jNorm, abcd, refractQ } from './optics.js?v=1.1.0';
 import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
 import { renderLabel, LABEL_ACCENTS } from './label-sprite.js?v=1.1.0';
 import { SELLMEIER_MATERIALS, CUSTOM_SELLMEIER, DEFAULT_CUSTOM_SELLMEIER } from './dispersion.js?v=1.1.0';
@@ -778,10 +778,19 @@ function attachUGIAxis(el, rodStart = 0){
 }
 
 /* ----------------- Factories ----------------- */
+export function validFocalLength(f){
+  return Number.isFinite(f) && Number.isFinite(1 / f);
+}
+
 export function makeLens({f=1.0, label}={}){
+  if (!validFocalLength(f)) throw new RangeError('A thin lens needs a finite, nonzero focal length.');
   const mesh = makePanel(0.0036,0.0036, matLens);
   const el = {
-    id: ELEMENT_ID++, type:"lens", mesh, props:{ f, label },
+    id: ELEMENT_ID++, type:"lens", mesh, props:{
+      label,
+      get f(){ return f; },
+      set f(value){ if (validFocalLength(value)) f = value; }
+    },
     abcd(q){ return abcd(q, 1, 0, -1 / this.props.f, 1); },
     jones(j){ return j; }
   };
@@ -829,14 +838,9 @@ export function makeThickLens({
       const n2 = (Number.isFinite(n2Raw) && Math.abs(n2Raw) > 1e-12) ? n2Raw : 1.0;
       const dirSign = Number.isFinite(ctx.dirSign) ? Number(ctx.dirSign) : 1;
 
-      let C = 0;
       const Rsurf = thickLensRadius(this, surfaceKind);
-      if (Number.isFinite(Rsurf) && Math.abs(Rsurf) >= 1e-9) {
-        const Reff = (dirSign >= 0) ? Rsurf : -Rsurf;
-        C = (n1 - n2) / (Reff * n2);
-      }
-
-      return abcd(q, 1, 0, C, n1 / n2);
+      const radius = dirSign >= 0 ? Rsurf : -Rsurf;
+      return refractQ(q, n1, n2, radius, ctx.cosI, ctx.cosT);
     },
     jones(j){ return j; }
   };
@@ -885,29 +889,9 @@ export function makeMirror({
       const n1 = Number.isFinite(ctx.n1) ? ctx.n1 : 1.0;
       const n2 = Number.isFinite(ctx.n2) ? ctx.n2 : nGlass;
 
-      let C = 0, D = 1;
-
-      if (surfaceKind === "front") {
-        // Determine direction based on refractive indices
-        // We assume "exiting" if we are starting in the dense medium (glass)
-        const isExiting = Math.abs(n1 - nGlass) < 1e-6;
-
-        // Entering (Air->Glass): Needs -R (upstream CoC for Concave)
-        // Exiting (Glass->Air):  Needs +R (downstream CoC for Concave)
-        const effectiveR = isExiting ? R : -R;
-
-        C = (n1 - n2) / (effectiveR * n2);
-        D = n1 / n2;
-      } else if (surfaceKind === "back") {
-        // Planar interface (R = infinity)
-        C = 0;
-        D = n1 / n2;
-      } else {
-        // Fallback for old behavior
-        C = -((nGlass - 1) / R);
-      }
-
-      return abcd(q, 1, 0, C, D);
+      const exiting = ctx.exiting ?? (Math.abs(n1 - nGlass) < 1e-6);
+      const radius = surfaceKind === "front" ? (exiting ? R : -R) : Infinity;
+      return refractQ(q, n1, n2, radius, ctx.cosI, ctx.cosT);
     },
 
     jones(j){ return j; }

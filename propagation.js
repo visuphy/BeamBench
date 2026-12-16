@@ -5,15 +5,17 @@
 
 // propagation.js - handles ray marching, Gaussian beam physics, and ribbon generation
 import * as THREE from 'three';
-import { AstigmaticBeam, Complex, abcd, jNorm, parseJonesComponent } from './optics.js?v=1.1.0';
+import { AstigmaticBeam, Complex, abcd, refractQ, jNorm, parseJonesComponent } from './optics.js?v=1.1.0';
 import { buildRibbon } from './ribbon.js?v=1.1.0';
 import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
 import * as pol from './polarization.js?v=1.1.0';
 import { shapeIndex } from './dispersion.js?v=1.1.0';
+import { pointInPolygon } from './shape-geometry.js?v=1.1.0';
+import { DEFAULT_INTENSITY_THRESHOLD_PERCENT, sampleRayDisk, spectralSampleCount } from './ray-sampling.js?v=1.1.0';
 
 const POL_SPACING = 0.005;
 const LAMBDA_KEY = "\u03bb";
-const MAX_RAY_SEEDS = 800;
+const FACE_EPS = 1e-8; // metres, also the near limit for the next raycast
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 /* ========= Wavelength to Color Helper ========= */
@@ -58,69 +60,79 @@ function polEllipseAngles(J){
 }
 
 /* ========= Physics Helpers ========= */
-function gaussianIrisTransmission(radius, width, offset, normal, direction){
-  const cosine = Math.abs(normal.dot(direction));
-  if (cosine === 0) return 0;
-  const offsetLength = offset.length();
-  const circular = typeof width === 'number';
-  const radialScale = circular ? width : Math.sqrt(width.xx + width.yy);
-  // Gaussian power beyond five beam radii is below floating-point precision.
-  if ((radius - offsetLength) * cosine > 5 * radialScale) return 1;
-
-  // The opening projects to an ellipse in the plane perpendicular to the beam.
-  const major = new THREE.Vector3().crossVectors(normal, direction).normalize();
-  if (!circular && major.lengthSq() === 0) major.copy(buildTransverseBasis(direction, width.up).v);
-  const minor = new THREE.Vector3().crossVectors(normal, major);
-  const x = (major.lengthSq() ? offset.dot(major) : offsetLength) / radialScale;
-  const y = offset.dot(minor) / radialScale;
-  const aperture = radius / radialScale;
-
-  let projectedWidth = (dx, dy) => Math.hypot(dx, cosine * dy);
-  let areaScale = 1;
-  if (!circular) {
-    const { u, v } = buildTransverseBasis(direction, width.up);
-    const mx = major.dot(v), my = major.dot(u), nx = minor.dot(v), ny = minor.dot(u);
-    const norm = radialScale * radialScale;
-    const xx = width.xx / norm, xy = width.xy / norm, yy = width.yy / norm;
-    const det = xx * yy - xy * xy;
-    if (det <= 0) return 0;
-    areaScale = Math.sqrt(det);
-    projectedWidth = (dx, dy) => {
-      const vx = mx * dx + nx * dy;
-      const vy = my * dx + ny * dy;
-      return Math.sqrt(Math.max(0, (yy * vx * vx - 2 * xy * vx * vy + xx * vy * vy) / det));
-    };
+// erf(x) via its positive-term series after factoring out exp(-x²).
+// Beyond six, the difference from ±1 is below double precision.
+function erf(x) {
+  if (Math.abs(x) >= 6) return Math.sign(x);
+  const x2 = x * x;
+  let term = x, sum = x;
+  for (let k = 1; k < 120; k++) {
+    term *= 2 * x2 / (2 * k + 1);
+    sum += term;
+    if (Math.abs(term) <= Math.abs(sum) * Number.EPSILON) break;
   }
-  const distance = Math.hypot(x, y);
-  const halfSpan = distance > aperture ? Math.asin(aperture / distance) : Math.PI;
-  const startAngle = Math.atan2(-y, -x) - halfSpan;
-  const samples = 64;
-  const step = 2 * halfSpan / samples;
-  let power = 0;
-
-  // Integrate the radial Gaussian exactly along each sampled direction.
-  for (let i = 0; i < samples; i++) {
-    const theta = startAngle + (i + 0.5) * step;
-    const dx = Math.cos(theta), dy = Math.sin(theta);
-    const cross = x * dy - y * dx;
-    const discriminant = aperture * aperture - cross * cross;
-    if (discriminant <= 0) continue;
-
-    const along = x * dx + y * dy;
-    const root = Math.sqrt(discriminant);
-    const projection = projectedWidth(dx, dy);
-    const far = (root - along) * projection;
-    const near = Math.max(0, (-root - along) * projection);
-    if (far > near) {
-      const radialPower = Math.exp(-2 * near * near) * -Math.expm1(-2 * (far - near) * (far + near));
-      power += radialPower * cosine / (areaScale * projection * projection);
-    }
-  }
-  return THREE.MathUtils.clamp(power * step / (2 * Math.PI), 0, 1);
+  return 2 / Math.sqrt(Math.PI) * Math.exp(-x2) * sum;
 }
 
-function getThickLensIndex(el){
-  const n = Number(el.props.n ?? 1.5);
+function gaussianIrisTransmission(radius, width, offset, normal, direction){
+  const cosine = normal.dot(direction);
+  if (!cosine || radius <= 0) return 0;
+  const circular = typeof width === 'number';
+  const xx = circular ? width * width : width.xx;
+  const xy = circular ? 0 : width.xy;
+  const yy = circular ? xx : width.yy;
+  const distance = offset.length();
+  if ((radius - distance) * Math.abs(cosine) > 5 * Math.sqrt(xx + yy)) return 1;
+  if (distance === 0 && Math.abs(cosine) === 1 && xx === yy && xy === 0) {
+    return -Math.expm1(-2 * radius * radius / xx);
+  }
+
+  // Project the beam ellipse along the propagation direction onto the iris.
+  // Its principal radii are the square roots of the projected matrix's eigenvalues.
+  const { v, u } = buildTransverseBasis(direction, circular ? WORLD_UP : width.up);
+  const { v: ex, u: ey } = buildTransverseBasis(normal);
+  v.addScaledVector(direction, -v.dot(normal) / cosine);
+  u.addScaledVector(direction, -u.dot(normal) / cosine);
+  const vx = v.dot(ex), vy = v.dot(ey), ux = u.dot(ex), uy = u.dot(ey);
+  const a = xx * vx * vx + 2 * xy * vx * ux + yy * ux * ux;
+  const b = xx * vx * vy + xy * (vx * uy + ux * vy) + yy * ux * uy;
+  const c = xx * vy * vy + 2 * xy * vy * uy + yy * uy * uy;
+  const angle = 0.5 * Math.atan2(2 * b, a - c);
+  const wide = Math.sqrt((a + c + Math.hypot(a - c, 2 * b)) / 2);
+  const narrow = Math.sqrt(Math.max(0, xx * yy - xy * xy)) / (wide * Math.abs(cosine));
+  const x = offset.dot(ex) * Math.cos(angle) + offset.dot(ey) * Math.sin(angle);
+  const y = offset.dot(ey) * Math.cos(angle) - offset.dot(ex) * Math.sin(angle);
+
+  // Integrate each chord analytically along the wide axis. Sampling the other
+  // axis in units of its own radius keeps even extremely thin beams resolved.
+  const lo = Math.max(-5, (-radius - y) / narrow);
+  const hi = Math.min(5, (radius - y) / narrow);
+  if (!(hi > lo)) return 0;
+  const mid = (hi + lo) / 2, half = (hi - lo) / 2;
+  const k = Math.SQRT2 / wide;
+  let previous = 0;
+  for (let count = 32; count <= 1024; count *= 2) {
+    const step = Math.PI / count;
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+      // Cosine substitution smooths the square-root endpoints of the aperture.
+      const theta = (i + 0.5) * step;
+      const t = mid + half * Math.cos(theta);
+      const h = Math.sqrt(Math.max(0, radius ** 2 - (y + narrow * t) ** 2));
+      const mass = 0.5 * (erf(k * (h - x)) + erf(k * (h + x)));
+      sum += Math.exp(-2 * t * t) * mass * Math.sin(theta);
+    }
+    const power = sum * step * half * Math.sqrt(2 / Math.PI);
+    if (count > 32 && Math.abs(power - previous) < 1e-10) return THREE.MathUtils.clamp(power, 0, 1);
+    previous = power;
+  }
+  return THREE.MathUtils.clamp(previous, 0, 1);
+}
+
+function mediumIndex(el, wavelengthNm){
+  if (!el) return 1;
+  if (el.type === 'customShape') return shapeIndex(el.props, wavelengthNm);
+  const n = Number(el._substrateMesh ? el.props.substrateN : el.props.n);
   return (Number.isFinite(n) && n > 0) ? n : 1.5;
 }
 
@@ -135,9 +147,10 @@ function reflectAcrossElementNormal(dirv, el){
 }
 function _hitWorldNormal(hit, el){
   if (hit && hit.face && hit.object) {
-    const n = hit.face.normal.clone();
-    n.transformDirection(hit.object.matrixWorld).normalize();
-    return n;
+    // Thick lenses have smooth vertex normals. Facet normals give a spurious
+    // angle of incidence even for a beam through the centre of a spherical lens.
+    const n = el.type === 'thickLens' && hit.normal ? hit.normal : hit.face.normal;
+    return n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld));
   }
   // Fallback: element's +z normal in world space
   return _elementWorldNormal(el);
@@ -197,21 +210,44 @@ function sphericalMirrorFocalLengths(radius, incoming, normal){
   return [radius * c / 2, radius / (2 * c)];
 }
 
+function beamInFrame(input, sagittal){
+  if (input.q instanceof AstigmaticBeam) {
+    const basis = buildTransverseBasis(input.dir, input.beamUp);
+    const tangential = new THREE.Vector3().crossVectors(sagittal, input.dir);
+    return input.q.rotate(tangential.dot(basis.v), tangential.dot(basis.u));
+  }
+  return AstigmaticBeam.fromQ(input.q);
+}
+
+function incidenceFrame(input, output, normal){
+  const sagittal = new THREE.Vector3().crossVectors(input.dir, normal).normalize();
+  const beam = beamInFrame(input, sagittal);
+  output.beamUp = sagittal;
+  output.astigmaticAxes = ['T', 'S'];
+  return beam;
+}
+
+function transmitBeam(path, newDir, normal, nextMedia, n2, surface = null, context = {}){
+  const n1 = path.nMedium;
+  if (path.beamModel !== 'rays' && n1 !== n2) {
+    let cosI = THREE.MathUtils.clamp(Math.abs(path.dir.dot(normal)), 1e-12, 1);
+    let cosT = THREE.MathUtils.clamp(Math.abs(newDir.dot(normal)), 1e-12, 1);
+    if (Math.abs(cosI - cosT) < 1e-12) cosI = cosT = 1;
+    else path.q = incidenceFrame(path, path, normal);
+    path.q = surface?.abcdTransmit
+      ? surface.abcdTransmit(path.q, { ...context, n1, n2, cosI, cosT })
+      : refractQ(path.q, n1, n2, Infinity, cosI, cosT);
+  }
+  turnBeam(path, newDir);
+  path.media = nextMedia;
+  path.nMedium = n2;
+}
+
 function reflectBeamProfile(input, output, normal, focalLengths = null){
   if (input.beamModel === "rays") return;
   const q = input.q;
   if (focalLengths && focalLengths[0] !== focalLengths[1]) {
-    const sagittal = new THREE.Vector3().crossVectors(input.dir, normal).normalize();
-    let beam = q;
-    if (q instanceof AstigmaticBeam) {
-      const basis = buildTransverseBasis(input.dir, input.beamUp);
-      const tangential = new THREE.Vector3().crossVectors(sagittal, input.dir);
-      beam = q.rotate(tangential.dot(basis.v), tangential.dot(basis.u));
-    } else {
-      beam = AstigmaticBeam.fromQ(q);
-    }
-    output.beamUp = sagittal;
-    output.astigmaticAxes = ['T', 'S'];
+    const beam = incidenceFrame(input, output, normal);
     output.q = beam.reflect().focus(1 / focalLengths[0], 1 / focalLengths[1]);
     return;
   }
@@ -394,7 +430,7 @@ export function recompute(context) {
     sources, elements, params,
     beamGroup, polGroup, tcontrols,
     ribbonMeshes, gratingLastInfo, meterLastInfo, elementLastInfo,
-    addSource, removeSourceByGroup, syncSourceW0ZR,
+    syncSourceW0ZR,
     clampToPlaneXZ, refreshAfterRecompute, causticSource, sketchSegments, reportInteractionCount
   } = context;
 
@@ -402,17 +438,32 @@ export function recompute(context) {
   const hadMeterReading = selectedMeter?.type === 'multimeter' && meterLastInfo.has(selectedMeter.id);
   meterLastInfo.clear();
   elementLastInfo.clear();
+  gratingLastInfo?.clear();
   // clear old ribbons & pol markers
   ribbonMeshes.forEach(m => { beamGroup.remove(m); m.geometry.dispose(); m.material.dispose(); });
   ribbonMeshes.length = 0; // Clear the array in place
   pol.beginFrame(polGroup);
 
-  // If no sources, add a temporary one
-  const activeSources = sources.length ? sources : [addSource({ position:new THREE.Vector3(0.0, 0.0, -0.0004), yawRad:0 })];
-  const removeImplicitAfter = sources.length===0 ? activeSources[0] : null;
-
   const meshes = [];
-  const lensVolumes = [];
+  const volumes = [];
+  const volumeFaces = new Map();
+  const volumeRay = new THREE.Raycaster();
+  const registerVolume = (el, faces, bounds, contains) => {
+    for (const mesh of faces) volumeFaces.set(mesh, el);
+    const size = bounds.getSize(new THREE.Vector3());
+    volumes.push({ el, contains, volume: size.x * size.y * size.z });
+  };
+  const registerPrism = (el, mesh) => {
+    const inverse = mesh.matrixWorld.clone().invert();
+    if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+    const bounds = mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld);
+    registerVolume(el, [mesh], bounds, origin => {
+      const p = origin.clone().applyMatrix4(inverse);
+      if (!mesh.geometry.boundingBox.containsPoint(p)) return false;
+      // The extruded outline is stored at half scale in the local z,x plane.
+      return mesh.userData.isSubstrate || pointInPolygon([2 * p.z, 2 * p.x], el.props.points);
+    });
+  };
   for (const e of elements) {
     e.mesh.updateWorldMatrix(true, true);
     if ((e.type === "thickLens" || (e.type === "mirror" && !e.props.flat)) &&
@@ -420,38 +471,40 @@ export function recompute(context) {
         e._surfaceMeshes.length) {
 
       meshes.push(...e._surfaceMeshes);
-      if (e.type === "thickLens") {
-        const front = e._surfaceMeshes.find(mesh => mesh.userData.surfaceKind === "front");
-        const back = e._surfaceMeshes.find(mesh => mesh.userData.surfaceKind === "back");
-        if (front && back) {
-          lensVolumes.push({
-            faces: [front, back],
-            bounds: front.geometry.boundingBox.clone().union(back.geometry.boundingBox).applyMatrix4(front.matrixWorld),
-            axis: new THREE.Vector3(0, 0, 1).transformDirection(front.matrixWorld),
-            n: getThickLensIndex(e)
-          });
-        }
+      const front = e._surfaceMeshes.find(mesh => mesh.userData.surfaceKind === "front");
+      const back = e._surfaceMeshes.find(mesh => mesh.userData.surfaceKind === "back");
+      if (front && back) {
+        const bounds = front.geometry.boundingBox.clone().union(back.geometry.boundingBox).applyMatrix4(front.matrixWorld);
+        const axis = _elementWorldNormal(e);
+        registerVolume(e, [front, back], bounds, origin => {
+          if (!bounds.containsPoint(origin)) return false;
+          volumeRay.set(origin, axis);
+          const [hit] = volumeRay.intersectObjects([front, back], false);
+          return hit?.object === back;
+        });
       }
     } else {
       meshes.push(e.mesh);
+      if (e.type === 'customShape') registerPrism(e, e.mesh);
     }
-    if (e._substrateMesh) meshes.push(e._substrateMesh);
+    if (e._substrateMesh) {
+      meshes.push(e._substrateMesh);
+      registerPrism(e, e._substrateMesh);
+    }
   }
 
-  const volumeRay = new THREE.Raycaster();
-  const initialMediumAt = (origin) => {
-    for (const { faces, bounds, axis, n } of lensVolumes) {
-      if (!bounds.containsPoint(origin)) continue;
-      volumeRay.set(origin, axis);
-      // Along the local +z axis, the back face comes first only from inside the lens.
-      const [hit] = volumeRay.intersectObjects(faces, false);
-      if (hit?.object.userData.surfaceKind === "back") return n;
-    }
-    return 1.0;
-  };
+  // For nested solids, an enclosing world bounding box is at least as large
+  // as the enclosed one. Keep the innermost medium last, regardless of load order.
+  volumes.sort((a, b) => b.volume - a.volume);
+  const initialMediaAt = origin => volumes.filter(v => v.contains(origin)).map(v => v.el);
 
 
   const maxInteractions = params.unlimitedInteractions ? Infinity : params.maxSegments;
+  // Stop before sampling a segment so ribbons, sketches, caustics and detectors
+  // all use the same paths. Allow roundoff at equality (e.g. T = 1 - 0.9996).
+  const threshold = params.intensityThresholdPercent ?? DEFAULT_INTENSITY_THRESHOLD_PERCENT;
+  const minAmplitude = Math.sqrt(threshold / 100) * (1 - 1e-12);
+  const canTrace = amplitude => amplitude > 0 && amplitude >= minAmplitude;
   let highestInteractionCount = 0;
 
   const completedPaths = [];
@@ -553,26 +606,24 @@ export function recompute(context) {
     const back = trail.length >= 2 ? trail[0].clone().sub(trail[1]).normalize() : p.dir.clone().negate();
     return from.clone().addScaledVector(back, remaining).multiplyScalar(1e3);
   };
-  const wFromQ = (qval, wavelength, M2=1.0)=>{
-    const inv = qval.inv();
-    const denom = Math.abs(inv.im) * Math.PI || 1e-18;
-    return Math.sqrt(M2) * Math.sqrt( wavelength / denom );
-  };
   const getPathLambda = (p) => {
     const lambda = p?.[LAMBDA_KEY];
     return Number.isFinite(lambda) ? lambda : 532e-9;
   };
+  // Refraction scales q by n2/n1 at a plane face. Use the local wavelength
+  // for radii so the beam stays continuous, keeping the vacuum wavelength for dispersion.
+  const gaussianWidthScale = p => (getPathLambda(p) / p.nMedium) * p.M2 / Math.PI;
   const widthFor = (p, qOverride = null) => {
     if (p?.beamModel === "rays") {
       return Math.max(1e-9, Number(p.rayRadius_m) || 1e-6);
     }
     const q = qOverride || p.q;
+    const scale = gaussianWidthScale(p);
     if (q instanceof AstigmaticBeam) {
       const { xx, xy, yy } = q.profile();
-      const scale = getPathLambda(p) * p.M2 / Math.PI;
       return { xx: xx * scale, xy: xy * scale, yy: yy * scale, up: p.beamUp };
     }
-    return wFromQ(q, getPathLambda(p), p.M2);
+    return Math.sqrt(scale / (Math.abs(q.inv().im) || 1e-18));
   };
   const computeBeamMetrics = (p, outputPoint = p.pos) => {
     const aRel = jNorm(p.J) / p.Jnorm;
@@ -594,8 +645,8 @@ export function recompute(context) {
       };
     }
 
+    const scale = gaussianWidthScale(p);
     if (p.q instanceof AstigmaticBeam) {
-      const scale = getPathLambda(p) * p.M2 / Math.PI;
       const astigmatism = p.q.waists().map(axis => ({
         w_um: Math.sqrt(axis.widthSq * scale) * 1e6,
         w0_um: Math.sqrt(axis.waistSq * scale) * 1e6,
@@ -609,9 +660,8 @@ export function recompute(context) {
 
     const invq = p.q.inv();
     const zR_m = p.q.im;
-    const lambda = getPathLambda(p);
     const w_um = widthFor(p) * 1e6;
-    const w0_um = Math.sqrt(zR_m * lambda * p.M2 / Math.PI) * 1e6;
+    const w0_um = Math.sqrt(zR_m * scale) * 1e6;
     const R_mm = (Math.abs(invq.re) < 1e-12) ? Infinity : (1 / invq.re) * 1e3;
     // Re(q) is the signed distance from the waist to the output point, measured along the beam.
     const waistPosition_mm = locateWaist(p, outputPoint, p.q.re);
@@ -627,6 +677,24 @@ export function recompute(context) {
       zR_mm: zR_m * 1e3
     };
   };
+  // An entry-face reading is useful only until a beam leaves the component.
+  // Keep the entire winning sample together, including its polarization.
+  const provisional = new Set();
+  const recordOutput = (el, p, extra, internal = p.media.includes(el), point = p.pos, gratingInfo) => {
+    const previous = elementLastInfo.get(el.id);
+    const Irel = (jNorm(p.J) / p.Jnorm) ** 2;
+    if (previous) {
+      const wasInternal = provisional.has(el.id);
+      if (internal && !wasInternal) return;
+      if (internal === wasInternal && Irel <= previous.Irel) return;
+    }
+    const reading = beamReadout(p, computeBeamMetrics(p, point), { ...extra, Irel });
+    if (internal) provisional.add(el.id);
+    else provisional.delete(el.id);
+    elementLastInfo.set(el.id, reading);
+    if (gratingInfo) gratingLastInfo?.set(el.id, gratingInfo);
+  };
+
   const beamReadout = (p, metrics, extra = {}) => ({
     x_mm: p.pos.x * 1e3,
     y_mm: p.pos.y * 1e3,
@@ -646,33 +714,12 @@ export function recompute(context) {
     jones: [p.J[0].clone(), p.J[1].clone()],
     ...extra
   });
-  const buildRayOffsets = (apertureRadiusM, spacingM) => {
-    const r = Math.max(0, Number(apertureRadiusM));
-    const s = Math.max(1e-9, Number(spacingM));
-    if (r <= 0) return [{ x: 0, y: 0 }];
-
-    const out = [];
-    for (let y = -r; y <= r + 1e-12; y += s) {
-      for (let x = -r; x <= r + 1e-12; x += s) {
-        if ((x * x + y * y) <= (r * r + 1e-15)) out.push({ x, y });
-      }
-    }
-    if (!out.length) out.push({ x: 0, y: 0 });
-    return out;
-  };
-  const capOffsets = (offsets, maxCount) => {
-    if (offsets.length <= maxCount) return offsets;
-    const n = Math.max(1, maxCount);
-    const step = offsets.length / n;
-    const out = [];
-    for (let i = 0; i < n; i++) out.push(offsets[Math.floor(i * step)]);
-    return out;
-  };
 
   // Seed paths per source (forward & backward) â€” with broadband spectral sampling
-  for (const s of activeSources) {
+  for (const s of sources) {
     clampToPlaneXZ(s.group);
-    syncSourceW0ZR(s);
+    const media = initialMediaAt(s.group.position);
+    syncSourceW0ZR(s, mediumIndex(media.at(-1), s.props.wavelength_nm));
 
     const beamMode = (s.props.beamMode === "rays") ? "rays" : "gaussian";
     const lambda0 = Number(s.props.wavelength_nm) * 1e-9;
@@ -680,7 +727,8 @@ export function recompute(context) {
     const intensityRel = Math.max(0, Number(s.props.intensity_rel ?? 1));
     const m2 = Math.max(1.0, Number(s.props.M2 ?? 1.0));
     const jSrc0 = jonesFrom(s.props.polPreset, s.props.customPolEx, s.props.customPolEy);
-    const jNorm0 = Math.max(1e-12, jNorm(jSrc0));
+    const sourceNorm = jNorm(jSrc0);
+    const jNorm0 = Math.max(1e-12, sourceNorm);
 
     const originCenter = s.group.position.clone();
     const qSrc = s.group.getWorldQuaternion(new THREE.Quaternion());
@@ -690,8 +738,7 @@ export function recompute(context) {
     const dirB = dirF.clone().multiplyScalar(-1);
 
     // Build spectral samples
-    let sampleCount = Math.max(1, Math.floor(Number(s.props.specSamples || 1)));
-    if (bandwidthNm > 0 && (sampleCount % 2 === 0)) sampleCount += 1;
+    const sampleCount = spectralSampleCount(s.props);
     const samples = [];
     if (bandwidthNm <= 0 || sampleCount === 1) {
       samples.push({ lambda: lambda0, weight: 1 });
@@ -708,6 +755,10 @@ export function recompute(context) {
       const sumW = samples.reduce((a, b) => a + b.weight, 0) || 1;
       samples.forEach(smp => smp.weight /= sumW);
     }
+    // Apply the cutoff after weighting, without redistributing discarded power.
+    const activeSamples = samples.filter(sample =>
+      canTrace(Math.sqrt(sample.weight * intensityRel) * (sourceNorm / jNorm0)));
+    if (!activeSamples.length) continue;
 
     const forwardLen = Math.max(0, Number(s.props.forward_cm) * 0.01);
     const backwardLen = Math.max(0, Number(s.props.backward_cm) * 0.01);
@@ -715,19 +766,14 @@ export function recompute(context) {
     if (dirCount === 0) continue;
 
     if (beamMode === "rays") {
-      const apertureRadiusM = Math.max(0, Number(s.props.rays_aperture_radius_mm ?? 1.0)) * 1e-3;
-      const spacingM = Math.max(1, Number(s.props.rays_spacing_um ?? 600)) * 1e-6;
       const rayRadiusM = Math.max(1, Number(s.props.rays_radius_um ?? 50)) * 1e-6;
-
-      let offsets = buildRayOffsets(apertureRadiusM, spacingM);
-      const maxOffsets = Math.max(1, Math.floor(MAX_RAY_SEEDS / Math.max(1, dirCount * samples.length)));
-      offsets = capOffsets(offsets, maxOffsets);
+      const { offsets } = sampleRayDisk(s.props);
       const rayOrigins = offsets.map(({ x, y }) => {
         const origin = originCenter.clone().addScaledVector(axisX, x).addScaledVector(axisY, y);
-        return { origin, nMedium: initialMediumAt(origin) };
+        return { origin, media: initialMediaAt(origin) };
       });
 
-      const makeRaySeed = (rayOrigin, nMedium, dir, maxLen, sample) => {
+      const makeRaySeed = (rayOrigin, media, dir, maxLen, sample) => {
         const scale = Math.sqrt(sample.weight * intensityRel);
         const jScaled = [
           jSrc0[0].mul(scale),
@@ -754,15 +800,15 @@ export function recompute(context) {
           amps: [amp0],
           polSamples: [],
           polSampleCountdown: POL_SPACING / 2.0,
-          nMedium,
+          media, nMedium: mediumIndex(media.at(-1), sample.lambda * 1e9),
           basisUp: axisY.clone(),
         };
       };
 
-      for (const sample of samples) {
-        for (const { origin, nMedium } of rayOrigins) {
-          if (forwardLen > 0) queue.push(makeRaySeed(origin, nMedium, dirF, forwardLen, sample));
-          if (backwardLen > 0) queue.push(makeRaySeed(origin, nMedium, dirB, backwardLen, sample));
+      for (const sample of activeSamples) {
+        for (const { origin, media } of rayOrigins) {
+          if (forwardLen > 0) queue.push(makeRaySeed(origin, media, dirF, forwardLen, sample));
+          if (backwardLen > 0) queue.push(makeRaySeed(origin, media, dirB, backwardLen, sample));
         }
       }
       continue;
@@ -770,16 +816,17 @@ export function recompute(context) {
 
     const w0M = Math.max(1e-9, Number(s.props.waist_w0_um) * 1e-6);
     const zRCenterM = Math.max(1e-12, Number(s.props.rayleigh_mm) * 1e-3);
-    const nMedium = initialMediumAt(originCenter);
     const astigmatic = !!s.props.astigmatic;
     const makeGaussianSeed = (dir, maxLen, sample, launch) => {
-      const zR = (s.lastEdited === 'w0') ? (Math.PI * w0M * w0M / sample.lambda) / m2 : zRCenterM;
+      const nMedium = mediumIndex(media.at(-1), sample.lambda * 1e9);
+      const localLambda = sample.lambda / nMedium;
+      const zR = (s.lastEdited === 'w0') ? (Math.PI * w0M * w0M / localLambda) / m2 : zRCenterM;
       // Astigmatic sources: axis 0 is horizontal, axis 1 vertical (the source's up, used as beamUp).
       // A waist `offset` mm in front of the source gives Re(q) = -offset there; a backward launch sees it behind.
       const sign = launch === 'Backward' ? -1 : 1;
       const axisQ = (waistUm, offsetMm) => {
         const w0 = Math.max(1e-9, Number(waistUm) * 1e-6);
-        return new Complex(-sign * (Number(offsetMm) || 0) * 1e-3, (Math.PI * w0 * w0 / sample.lambda) / m2);
+        return new Complex(-sign * (Number(offsetMm) || 0) * 1e-3, (Math.PI * w0 * w0 / localLambda) / m2);
       };
       const q0 = astigmatic
         ? AstigmaticBeam.fromAxes(axisQ(s.props.waistH_um, s.props.waistOffsetH_mm), axisQ(s.props.waistV_um, s.props.waistOffsetV_mm))
@@ -809,7 +856,7 @@ export function recompute(context) {
         amps: [amp0],
         polSamples: [],
         polSampleCountdown: POL_SPACING / 2.0,
-        nMedium,
+        media, nMedium,
         basisUp: axisY.clone(),
         caustic: s === causticSource ? { launch, hits: [], route: [] } : null,
         waistTrail: [originCenter.clone()],
@@ -822,52 +869,56 @@ export function recompute(context) {
       return seed;
     };
 
-    for (const sample of samples) {
+    for (const sample of activeSamples) {
       if (forwardLen > 0) queue.push(makeGaussianSeed(dirF, forwardLen, sample, 'Forward'));
       if (backwardLen > 0) queue.push(makeGaussianSeed(dirB, backwardLen, sample, 'Backward'));
     }
   }
-  const AMP_CUTOFF = 0.02;
-  const MAX_BEAMS  = 600;
+  // Limit the growth of split paths, never the processing of paths already
+  // queued. Reserve enough space for every seed to pass through two splitters.
+  let branchesLeft = Math.max(600, 6 * queue.length);
+  let branchLimitReached = false;
 
-  // Grating orders using demo convention: sin(beta) = sin(alpha) - m * lambda / d
-  function computeGratingOrders(el, inDir, lambda){
+  // The component parallel to the grooves is conserved. The grating changes
+  // only the across-groove component, then the unit-length constraint fixes z.
+  function computeGratingOrders(el, inDir, lambda, nMedium){
     const qW = el.mesh.getWorldQuaternion(new THREE.Quaternion());
-    const n = new THREE.Vector3(0,0,1).applyQuaternion(qW).normalize(); // full normal
-    let t  = new THREE.Vector3(1,0,0).applyQuaternion(qW);              // local +X
-    t = t.sub(n.clone().multiplyScalar(t.dot(n))).normalize();          // Gramâ€“Schmidt into the grating plane
-    const sinAlpha = THREE.MathUtils.clamp(inDir.dot(t), -1, 1);
-    const cosAlpha = Math.abs(THREE.MathUtils.clamp(inDir.dot(n), -1, 1));
-    const alpha = Math.atan2(sinAlpha, cosAlpha);
-    const alphaDeg = THREE.MathUtils.radToDeg(alpha);
+    const local = inDir.clone().applyQuaternion(qW.clone().invert()).normalize();
+    const alphaDeg = THREE.MathUtils.radToDeg(Math.atan2(local.x, Math.abs(local.z)));
 
-    const d = el.props.d_um * 1e-6;
+    const d = el.props.d_um * 1e-6 * nMedium; // lambda is the vacuum wavelength
     const M = Math.max(0, Math.floor(el.props.orders));
-    const fromSide = Math.sign(inDir.dot(n)) || 1;
+    const side = (Math.sign(local.z) || 1) * (el.props.mode === 'reflective' ? -1 : 1);
+    const projectedSq = local.x ** 2 + local.z ** 2;
 
     const out = [];
     for(let m=-M; m<=M; m++){
-      const sinBeta = sinAlpha - (m * lambda / d);
-      if(Math.abs(sinBeta) > 1) continue;
-      const cosBeta = Math.sqrt(Math.max(0, 1 - sinBeta*sinBeta));
-      const beta = Math.atan2(sinBeta, cosBeta);
-      const betaDeg = THREE.MathUtils.radToDeg(beta);
-      const nComp = (el.props.mode === "reflective" ? -fromSide : fromSide) * cosBeta;
-      const dirOut = n.clone().multiplyScalar(nComp).add( t.clone().multiplyScalar(sinBeta) ).normalize();
-      const disp_deg_per_nm = (cosBeta > 1e-12) ? Math.abs(-m / (d * cosBeta)) * (180/Math.PI) * 1e-9 : Infinity;
-      out.push({ m, dir: dirOut, betaDeg, disp_deg_per_nm });
+      const x = local.x - m * lambda / d;
+      const zSq = projectedSq - x * x;
+      // Exactly grazing orders have no finite paraxial output profile.
+      if (m !== 0 && zSq <= 1e-14) continue;
+      const z = Math.sqrt(Math.max(0, zSq));
+      const betaDeg = THREE.MathUtils.radToDeg(Math.atan2(x, z));
+      const dirOut = new THREE.Vector3(x, local.y, side * z).applyQuaternion(qW).normalize();
+      const disp_deg_per_nm = m === 0 ? 0 : THREE.MathUtils.radToDeg(Math.abs(m) / (d * z)) * 1e-9;
+      // Project the same illuminated footprint into both transverse frames.
+      // Local y follows the grooves. Conical incidence also shears the spot.
+      const magnification = side * z / local.z;
+      const shear = (local.x - x) * local.y / local.z;
+      out.push({ m, dir: dirOut, betaDeg, disp_deg_per_nm, magnification, shear });
     }
-    gratingLastInfo.set(el.id, {
+    const info = {
       alphaDeg,
       entries: out.map(o => ({ m:o.m, thetaDeg:o.betaDeg, disp_deg_per_nm:o.disp_deg_per_nm }))
-    });
-    return { orders: out };
+    };
+    const grooves = new THREE.Vector3(0, 1, 0).applyQuaternion(qW);
+    return { orders: out, info, grooves };
   }
 
   const cloneBranch = (path, routeStep) => {
     const parent = path.caustic;
     return {
-      pos: path.pos.clone(), q: path.q, traveled: path.traveled, lastHit: null,
+      pos: path.pos.clone(), dir: path.dir.clone(), q: path.q, traveled: path.traveled, lastHit: null,
       interactions: path.interactions,
       maxLen: path.maxLen, [LAMBDA_KEY]: getPathLambda(path), Jnorm: path.Jnorm, M2: path.M2,
       beamModel: path.beamModel, rayRadius_m: path.rayRadius_m,
@@ -877,7 +928,9 @@ export function recompute(context) {
       widths: parent ? path.widths.slice() : [], amps: parent ? path.amps.slice() : [],
       polSamples: [],
       polSampleCountdown: path.polSampleCountdown,
-      nMedium: path.nMedium,
+      media: path.media, nMedium: path.nMedium,
+      faceLogs: path.faceLogs && new Map(path.faceLogs),
+      substrateInput: path.substrateInput,
       beamUp: path.beamUp,
       basisUp: _cloneBasisUp(path),
       waistTrail: path.waistTrail,
@@ -893,20 +946,18 @@ export function recompute(context) {
 
   /**
    * Sends a beam through a flat dielectric face computed by dielectricFace(): one outgoing part continues on
-   * this path (returns true); two parts split into branches, the stronger keeping the lineage (returns false).
-   * `record(target)` is called with the strongest outgoing beam.
+   * this path (returns true); two parts split into branches (returns false).
+   * Record each candidate so an internal reflection cannot hide an exit.
    */
-  const passDielectricFace = (path, hit, face, normal, n1, n2, record) => {
+  const passDielectricFace = (path, hit, face, normal, nextMedia, n2, record) => {
+    const n1 = path.nMedium;
     const configure = (target, part, kind) => {
       if (kind === 'reflected') {
         reflectBeamProfile(path, target, normal);
         target.dir = face.kr.clone();
         target.nMedium = n1;
       } else {
-        turnBeam(target, face.kt.clone(), path.dir);
-        target.nMedium = n2;
-        // Flat interface: no focusing, only the index step (same convention as the thick lens faces).
-        if (path.beamModel !== "rays") target.q = abcd(path.q, 1, 0, 0, n1 / n2);
+        transmitBeam(target, face.kt.clone(), normal, nextMedia, n2);
       }
       target.J = part.J;
       target.basisUp = part.basisUp;
@@ -915,54 +966,44 @@ export function recompute(context) {
       target.dirs.push(target.dir.clone());
       target.widths.push(widthFor(target));
       target.amps.push(jNorm(target.J) / target.Jnorm);
-      target.pos.add(target.dir.clone().multiplyScalar(1e-6));
     };
     const parts = [['transmitted', face.transmitted], ['reflected', face.reflected]]
       .filter(([, part]) => part && jNorm(part.J) > 0)
       .sort((a, b) => jNorm(b[1].J) - jNorm(a[1].J));   // strongest first
     if (parts.length === 1) {
+      if (!canTrace(jNorm(parts[0][1].J) / path.Jnorm)) return false;
       configure(path, parts[0][1], parts[0][0]);
       record(path);
       return true;
     }
-    parts.forEach(([kind, part], index) => {
+    parts.forEach(([kind, part]) => {
       const branch = cloneBranch(path, kind === 'reflected' ? 'Reflected' : 'Transmitted');
-      branch.traceId = index === 0 ? path.traceId : -1;
       configure(branch, part, kind);
-      if (index === 0) record(branch);
+      record(branch);
       enqueueBranch(branch);
     });
     return false;
   };
 
-  // Custom-shape surface logs (element id → faces met by the first beam lineage that reaches it).
-  const shapeLogs = new Map();
-  let traceCounter = 0;
-
   const enqueueBranch = branch => {
-    if (branch.interactions < maxInteractions && jNorm(branch.J) / branch.Jnorm >= AMP_CUTOFF) {
-      queue.push(branch);
-    }
+    if (branch.interactions >= maxInteractions || !canTrace(branch.amps.at(-1))) return;
+    if (!branchesLeft) { branchLimitReached = true; return; }
+    branchesLeft--;
+    queue.push(branch);
   };
 
-  while(queue.length && (completedPaths.length + queue.length) < MAX_BEAMS){
-    const path = queue.shift();
-    path.traceId ??= ++traceCounter;
+  for (const path of queue) {
 
     while(path.interactions < maxInteractions && path.traveled < path.maxLen){
       settleTrail(path);
-      const rc = new THREE.Raycaster(path.pos, path.dir, 1e-8, Math.max(1e-5, path.maxLen - path.traveled));
-      const hits = rc.intersectObjects(meshes, false).filter(h => {
-  // Only skip the *immediate* self-intersection at the same point
-  if (!path.lastHit) return true;
-  if (h.object !== path.lastHit) return true;
-  return h.distance > 1e-7;  // tweak epsilon if needed
-});
+      const rc = new THREE.Raycaster(path.pos, path.dir, FACE_EPS, path.maxLen - path.traveled);
+      const hits = rc.intersectObjects(meshes, false).filter(h =>
+        h.object !== path.lastHit || h.distance > 1e-7);
 
       const aHere = jNorm(path.J) / path.Jnorm;
       // Sample each waist explicitly when it falls inside the free-space segment.
       const sampleSegment = (L)=>{
-        if (sketchSegments && !removeImplicitAfter && aHere > 0 && L > 0) {
+        if (sketchSegments && aHere > 0 && L > 0) {
           sketchSegments.push({
             from: path.pos.clone(), to: path.pos.clone().addScaledVector(path.dir, L),
             color: wavelengthNmToHex(getPathLambda(path) * 1e9), rays: path.beamModel === 'rays'
@@ -1031,7 +1072,21 @@ export function recompute(context) {
         break;
       }
 
-      const hit = hits[0];
+      // Cross coincident faces once, including a direct transition between
+      // touching blocks. Only transmitted branches adopt the new set of media.
+      let hit = hits[0];
+      const currentMedium = path.media.at(-1);
+      let nextMedia = path.media;
+      if (volumeFaces.has(hit.object)) {
+        const coincident = hits.filter(h => h.distance - hit.distance <= FACE_EPS && volumeFaces.has(h.object));
+        const crossed = new Set(coincident.map(h => volumeFaces.get(h.object)));
+        nextMedia = path.media.filter(el => !crossed.has(el));
+        for (const { el } of volumes) {
+          if (crossed.has(el) && !path.media.includes(el)) nextMedia.push(el);
+        }
+        hit = coincident.find(h => volumeFaces.get(h.object) === currentMedium) ?? hit;
+      }
+      const nextMedium = nextMedia.at(-1);
       const L = hit.distance;
       path.interactions++;
       if (aHere > 0) highestInteractionCount = Math.max(highestInteractionCount, path.interactions);
@@ -1064,6 +1119,12 @@ export function recompute(context) {
       const sinTheta = new THREE.Vector3().crossVectors(path.dir, nWorld_hit).length();
       const aoi_deg_hit = THREE.MathUtils.radToDeg(Math.atan2(sinTheta, cosTheta));
       const incomingDir_hit = path.dir.clone();
+      const recordComponent = (beam, details = {}, gratingInfo) => {
+        const extra = { aoi_deg: aoi_deg_hit, incomingDir: incomingDir_hit, ...details };
+        const towardSlab = !!el._substrateMesh && beam.dir.dot(nWorld_hit) > 0;
+        if (towardSlab) beam.substrateInput = { el, extra, gratingInfo };
+        recordOutput(el, beam, extra, towardSlab || beam.media.includes(el), hit.point, gratingInfo);
+      };
 
       /* ---------- Beam Block ---------- */
       if(el.type === "beamBlock"){ break; }
@@ -1073,9 +1134,8 @@ export function recompute(context) {
         // Faces by their local normal: −z touches the thin surface, +z is the back face, the rest are edges.
         const localZ = hit.face?.normal?.z ?? 0;
         if (Math.abs(localZ) < 0.5) break;                   // edge of the slab: absorbed, like lens edges
-        const nSub = Number(el.props.substrateN) >= 1 ? Number(el.props.substrateN) : 1.5;
         const n1 = path.nMedium ?? 1.0;
-        const n2 = Math.abs(n1 - nSub) < 1e-6 ? 1.0 : nSub;
+        const n2 = mediumIndex(nextMedium, getPathLambda(path) * 1e9);
         const backFace = localZ > 0;
         const normal = _hitWorldNormal(hit, el);
         const face = dielectricFace({
@@ -1083,16 +1143,14 @@ export function recompute(context) {
           // The face against the thin surface is optically in contact with it: no reflection there.
           mode: backFace && el.props.substrateFresnel ? 'fresnel' : 'ratio', ratio: 0
         });
-        const leaving = n2 < n1;
-        const continues = passDielectricFace(path, hit, face, normal, n1, n2, target => {
+        const leaving = currentMedium === el;
+        const continues = passDielectricFace(path, hit, face, normal, nextMedia, n2, target => {
           // The element's readout shows the beam once it has left the substrate.
-          if (!leaving) return;
-          try {
-            const metrics = computeBeamMetrics(target);
-            if (metrics.Irel >= (elementLastInfo.get(el.id)?.Irel ?? -1) - 1e-9) {
-              elementLastInfo.set(el.id, { ...elementLastInfo.get(el.id), ...beamReadout(target, metrics, { Irel: metrics.Irel }) });
-            }
-          } catch (e) {}
+          if (!leaving || target.media.includes(el)) return;
+          const input = target.substrateInput?.el === el ? target.substrateInput : null;
+          target.substrateInput = null;
+          // On reverse traversal the thin element is still ahead of the beam.
+          recordOutput(el, target, input?.extra, !backFace, hit.point, input?.gratingInfo);
         });
         if (continues) continue;
         break;
@@ -1102,30 +1160,30 @@ export function recompute(context) {
       if (el.type === "customShape") {
         // n at this beam's own wavelength, so spectral samples disperse.
         const lambdaNm = getPathLambda(path) * 1e9;
-        const nGlass = shapeIndex(el.props, lambdaNm);
         const n1 = path.nMedium ?? 1.0;
-        const n2 = Math.abs(n1 - nGlass) < 1e-6 ? 1.0 : nGlass;   // a beam at the glass index is inside
+        const n2 = mediumIndex(nextMedium, lambdaNm);
         const normal = _hitWorldNormal(hit, el);
         const face = dielectricFace({
           J: path.J, dir: path.dir, basisUp: _cloneBasisUp(path), normal, n1, n2,
           mode: el.props.surface === 'fresnel' ? 'fresnel' : 'ratio', ratio: Number(el.props.reflectance) || 0
         });
 
-        // Surface log for the Inspector: the faces met by the first beam lineage that reaches this shape.
-        let log = shapeLogs.get(el.id);
-        if (!log) { log = { trace: path.traceId, faces: [], lambda_nm: lambdaNm, n: nGlass }; shapeLogs.set(el.id, log); }
-        const logging = log.trace === path.traceId;
-        if (logging && log.faces.length < 12) {
-          log.faces.push({ aoi_deg: face.aoi_deg, R: face.R, T: face.T, Rs: face.Rs, Rp: face.Rp, tir: face.tir,
-            phase_deg: face.phase_deg, entering: n2 > n1 });
-        }
-        const continues = passDielectricFace(path, hit, face, normal, n1, n2, target => {
-          if (!logging && elementLastInfo.has(el.id)) return;
-          try {
-            const metrics = computeBeamMetrics(target);
-            elementLastInfo.set(el.id, beamReadout(target, metrics, { incidence_deg: face.aoi_deg, Irel: metrics.Irel, faces: log.faces,
-              glass: { lambda_nm: log.lambda_nm, n: log.n } }));
-          } catch (e) {}
+        // Each split inherits its own surface history. Older readings must
+        // stay unchanged if a weaker reflection crosses another face.
+        path.faceLogs ??= new Map();
+        const logFace = (shape, entering) => {
+          const previous = path.faceLogs.get(shape.id) ?? [];
+          if (previous.length >= 12) return previous;
+          const faces = [...previous, { aoi_deg: face.aoi_deg, R: face.R, T: face.T, Rs: face.Rs, Rp: face.Rp,
+            tir: face.tir, phase_deg: face.phase_deg, entering }];
+          path.faceLogs.set(shape.id, faces);
+          return faces;
+        };
+        const faces = logFace(el, nextMedium === el);
+        if (nextMedium !== el && nextMedium?.type === 'customShape' && !path.media.includes(nextMedium) && face.T > 0) logFace(nextMedium, true);
+        const continues = passDielectricFace(path, hit, face, normal, nextMedia, n2, target => {
+          recordOutput(el, target, { incidence_deg: face.aoi_deg, faces,
+            glass: { lambda_nm: lambdaNm, n: mediumIndex(el, lambdaNm) } });
         });
         if (continues) continue;
         break;
@@ -1145,15 +1203,8 @@ export function recompute(context) {
           path.J = path.J.map(component => component.mul(amplitude));
         }
 
-        const metrics = computeBeamMetrics(path);
-        if (metrics.Irel >= (elementLastInfo.get(el.id)?.Irel ?? -1)) {
-          elementLastInfo.set(el.id, beamReadout(path, metrics, {
-            aoi_deg: aoi_deg_hit,
-            incomingDir: incomingDir_hit,
-            Irel: metrics.Irel
-          }));
-        }
-        if (power === 0 || metrics.Irel === 0) break;
+        recordComponent(path);
+        if (!canTrace(jNorm(path.J) / path.Jnorm)) break;
 
         path.lastHit = hit.object;
         path.pts.push(path.pos.clone());
@@ -1208,18 +1259,8 @@ export function recompute(context) {
         reflected.amps.push( jNorm(reflected.J) / reflected.Jnorm );
         reflected.pos.add(reflected.dir.clone().multiplyScalar(1e-6));
 
-        // Record the stronger output branch for this splitter element
-        try {
-          const tI = Math.pow(jNorm(transmitted.J) / transmitted.Jnorm, 2);
-          const rI = Math.pow(jNorm(reflected.J)   / reflected.Jnorm,   2);
-          const best = (tI >= rI) ? transmitted : reflected;
-          const metrics = computeBeamMetrics(best, hit.point);
-          elementLastInfo.set(el.id, beamReadout(best, metrics, {
-            aoi_deg: aoi_deg_hit,
-            incomingDir: incomingDir_hit,
-            Irel: (tI >= rI) ? tI : rI,
-          }));
-        } catch(e) {}
+        if (jNorm(transmitted.J) > 0) recordComponent(transmitted);
+        if (jNorm(reflected.J) > 0) recordComponent(reflected);
 
 
         enqueueBranch(transmitted);
@@ -1230,9 +1271,8 @@ export function recompute(context) {
       /* ---------- Unified Mirror (flat/spherical) with dichroic bands ---------- */
       if (el.type === "mirror") {
       const isCurvedMirror = !el.props.flat && Number.isFinite(el.props.R);
-      const nMirror = el.props.n ?? 1.5;
       const nCurr = path.nMedium ?? 1.0;
-      const isInsideMirror = isCurvedMirror && (Math.abs(nCurr - nMirror) < 1e-6);
+      const isInsideMirror = isCurvedMirror && currentMedium === el;
       const surfaceKind = isCurvedMirror ? (hit.object?.userData?.surfaceKind || null) : 'front';
       const isFront = (surfaceKind === 'front');
 
@@ -1276,26 +1316,14 @@ export function recompute(context) {
   if (isCurvedMirror) {
     // Use Snell's law through the local spherical surface,
     // but handle total internal reflection when it occurs.
-    const n2 = isInsideMirror ? 1.0 : nMirror; // inside->air or air->mirror
+    const n2 = mediumIndex(nextMedium, getPathLambda(path) * 1e9);
     const { dir: newDir, tir } = refractAcrossHitNormal(path.dir, hit, nCurr, n2, el);
-    turnBeam(transmitted, newDir, path.dir);
-
+    const normal = _hitWorldNormal(hit, el);
     if (tir) {
-      // TIR: stay in the same medium (inside the mirror substrate)
-      transmitted.nMedium = nCurr;
-      reflectBeamProfile(path, transmitted, _hitWorldNormal(hit, el));
-      // No transmission ABCD here because there is no transmitted beam.
+      reflectBeamProfile(path, transmitted, normal);
+      transmitted.dir = newDir;
     } else {
-      transmitted.nMedium = n2;
-
-      // Gaussian-beam update at EACH physical surface, with proper n1/n2 and R sign
-      if (path.beamModel !== "rays" && typeof el.abcdTransmit === "function") {
-        transmitted.q = el.abcdTransmit(transmitted.q, {
-          surfaceKind: surfaceKind,
-          n1: nCurr,   // index on incident side of this surface
-          n2: n2       // index on transmitted side
-        });
-      }
+      transmitBeam(transmitted, newDir, normal, nextMedia, n2, el, { surfaceKind, exiting: isInsideMirror });
     }
   } else {
     // Flat mirror transmission: no refraction or focusing
@@ -1313,7 +1341,7 @@ export function recompute(context) {
   transmitted.dirs.push(transmitted.dir.clone());
     transmitted.widths.push(widthFor(transmitted));
     transmitted.amps.push( jNorm(transmitted.J) / transmitted.Jnorm );
-    transmitted.pos.add(transmitted.dir.clone().multiplyScalar(1e-6));
+    if (!isCurvedMirror) transmitted.pos.add(transmitted.dir.clone().multiplyScalar(1e-6));
     enqueueBranch(transmitted);
   }
 
@@ -1350,27 +1378,10 @@ export function recompute(context) {
     enqueueBranch(reflected);
   }
 
-  // ===== Record strongest branch (unchanged logic) =====
-  try {
-    let best = null, bestI = -1;
-    if (transmitted) {
-      const It = Math.pow(jNorm(transmitted.J) / transmitted.Jnorm, 2);
-      if (It > bestI) { best = transmitted; bestI = It; }
-    }
-    if (reflected) {
-      const Ir = Math.pow(jNorm(reflected.J) / path.Jnorm, 2);
-      if (Ir > bestI) { best = reflected; bestI = Ir; }
-    }
-    if (best) {
-      const metrics = computeBeamMetrics(best, hit.point);
-      elementLastInfo.set(el.id, beamReadout(best, metrics, {
-        aoi_deg: aoi_deg_hit,
-        incomingDir: incomingDir_hit,
-        mirrorFocalLengths_mm: reflectedFocalLengths?.map(f => f * 1e3),
-        Irel: bestI,
-      }));
-    }
-  } catch (e) {}
+  if (transmitted) recordComponent(transmitted);
+  if (reflected) recordComponent(reflected, {
+    mirrorFocalLengths_mm: reflectedFocalLengths?.map(f => f * 1e3)
+  });
   break;
 }
 
@@ -1381,10 +1392,8 @@ export function recompute(context) {
           break;
         }
 
-        const nLens = getThickLensIndex(el);
         const nCurr = path.nMedium ?? 1.0;
-        const isInsideLens = Math.abs(nCurr - nLens) < 1e-6;
-        const n2 = isInsideLens ? 1.0 : nLens;
+        const n2 = mediumIndex(nextMedium, getPathLambda(path) * 1e9);
 
         const qW = el.mesh.getWorldQuaternion(new THREE.Quaternion());
         const lensPlusZ = new THREE.Vector3(0, 0, 1).applyQuaternion(qW).normalize();
@@ -1395,52 +1404,33 @@ export function recompute(context) {
           reflectBeamProfile(path, path, _hitWorldNormal(hit, el));
           path.dir = newDir;
         } else {
-          turnBeam(path, newDir);
+          transmitBeam(path, newDir, _hitWorldNormal(hit, el), nextMedia, n2, el, { surfaceKind, dirSign });
         }
         path.basisUp = _projectBasisUp(path.dir, _cloneBasisUp(path));
 
-        if (!tir) {
-          path.nMedium = n2;
-          if (path.beamModel !== "rays" && typeof el.abcdTransmit === "function") {
-            path.q = el.abcdTransmit(path.q, {
-              surfaceKind: surfaceKind,
-              n1: nCurr,
-              n2: n2,
-              dirSign: dirSign
-            });
-          }
-        } else {
-          path.nMedium = nCurr;
-        }
-
-        try {
-          const metrics = computeBeamMetrics(path);
-          elementLastInfo.set(el.id, beamReadout(path, metrics, {
-            aoi_deg: aoi_deg_hit,
-            incomingDir: incomingDir_hit,
-            Irel: metrics.Irel,
-          }));
-        } catch (e) {}
+        recordComponent(path);
 
         path.lastHit = hit.object;
         path.pts.push(path.pos.clone());
         path.dirs.push(path.dir.clone());
         path.widths.push(widthFor(path));
         path.amps.push(jNorm(path.J) / path.Jnorm);
-        path.pos.add(path.dir.clone().multiplyScalar(1e-6));
         continue;
       }
 
 
       /* ---------- Diffraction grating ---------- */
       if (el.type === "grating") {
-        const { orders } = computeGratingOrders(el, path.dir, getPathLambda(path));
+        const { orders, info, grooves } = computeGratingOrders(el, path.dir, getPathLambda(path), path.nMedium);
         if (!orders.length) { break; }
+        // Keep the visibility controls available even if all orders are hidden.
+        if (!gratingLastInfo?.has(el.id)) gratingLastInfo?.set(el.id, info);
 
         const isReflective = (el.props.mode === "reflective");
         const gain = 1 / Math.sqrt(orders.length);
+        const inputBeam = path.beamModel === 'rays' ? null
+          : beamInFrame(path, buildTransverseBasis(path.dir, grooves).u);
 
-        let _bestForThisGrating = null;
         for (const o of orders) {
           // If the visibility for this order is explicitly set to false, skip it.
           // If it's undefined, it defaults to visible.
@@ -1448,7 +1438,12 @@ export function recompute(context) {
               continue;
           }
           const branch = cloneBranch(path, `Order ${o.m}`);
-          if (isReflective && path.beamUp) {
+          if (o.m !== 0 && inputBeam) {
+            branch.dir = o.dir.clone();
+            branch.beamUp = buildTransverseBasis(branch.dir, grooves).u;
+            branch.astigmaticAxes = ['T', 'S'];
+            branch.q = inputBeam.stretchTangential(o.magnification, o.shear);
+          } else if (isReflective && path.beamUp) {
             reflectBeamProfile(path, branch, _elementWorldNormal(el));
             turnBeam(branch, o.dir.clone(), reflectAcrossElementNormal(path.dir, el));
           } else {
@@ -1477,30 +1472,10 @@ export function recompute(context) {
           branch.dirs.push(branch.dir.clone());
           branch.widths.push(widthFor(branch));
           branch.amps.push(jNorm(branch.J) / branch.Jnorm);
-          branch.pos.add(branch.dir.clone().multiplyScalar(1e-6));
 
-          // track strongest branch for element readout
-          try {
-            const I = Math.pow(jNorm(branch.J) / branch.Jnorm, 2);
-            if(!_bestForThisGrating || I > _bestForThisGrating.Irel){
-              const metrics = computeBeamMetrics(branch, hit.point);
-              _bestForThisGrating = beamReadout(branch, metrics, { Irel: I });
-            }
-          } catch(e) {}
-
-
+          recordComponent(branch, {}, info);
           enqueueBranch(branch);
         }
-        try{
-          if(_bestForThisGrating){
-            const infoToSet = {
-              ..._bestForThisGrating,
-              aoi_deg: aoi_deg_hit,
-              incomingDir: incomingDir_hit,
-            };
-            elementLastInfo.set(el.id, infoToSet);
-          }
-        } catch(e) {}
         break;
       }
       
@@ -1509,19 +1484,26 @@ export function recompute(context) {
         const metrics = computeBeamMetrics(path);
         const lambdaNm = getPathLambda(path) * 1e9;
 
-        meterLastInfo.set(el.id, beamReadout(path, metrics, {
-          aoi_deg: aoi_deg_hit,
-          incomingDir: incomingDir_hit,
-          Irel: metrics.Irel,
-          wavelength_nm: lambdaNm,
-        }));
+        // Detector power adds incoherently across rays, wavelengths and paths.
+        // Keep a single real beam for the profile, alignment and Jones readouts.
+        const previous = meterLastInfo.get(el.id);
+        const total = (previous?.Irel ?? 0) + metrics.Irel;
+        const count = (previous?.contributions ?? 0) + Number(metrics.Irel > 0);
+        const strongest = !previous || metrics.Irel > previous.peakIrel ||
+          (metrics.Irel === previous.peakIrel && lambdaNm < previous.wavelength_nm);
+        const reading = strongest ? beamReadout(path, metrics, {
+          aoi_deg: aoi_deg_hit, incomingDir: incomingDir_hit,
+          peakIrel: metrics.Irel, wavelength_nm: lambdaNm
+        }) : previous;
+        reading.Irel = total;
+        reading.contributions = count;
+        meterLastInfo.set(el.id, reading);
         // continue propagation straight through (no change to q or J)
         path.lastHit = hit.object;
         path.pts.push(path.pos.clone());
         path.dirs.push(path.dir.clone());
         path.widths.push(widthFor(path));
         path.amps.push( jNorm(path.J) / path.Jnorm );
-        path.pos.add(path.dir.clone().multiplyScalar(1e-6));
         continue; // next step
       }
       
@@ -1556,7 +1538,7 @@ export function recompute(context) {
         const sv = path.dir.dot(v) / denomAbs;
 
         // Thin-lens map: s' = s - x/f in BOTH in-plane directions
-        const f = el.props.f || 1.0;           // meters; sign handles converging/diverging
+        const f = el.props.f;                 // meters; sign handles converging/diverging
         const su2 = su - (ru / f);
         const sv2 = sv - (rv / f);
 
@@ -1569,15 +1551,7 @@ export function recompute(context) {
         path.basisUp = _projectBasisUp(path.dir, _cloneBasisUp(path));
 
         
-        // Record output beam state for lens
-        try{
-          const metrics = computeBeamMetrics(path);
-          elementLastInfo.set(el.id, beamReadout(path, metrics, {
-            aoi_deg: aoi_deg_hit,
-            incomingDir: incomingDir_hit,
-            Irel: metrics.Irel,
-          }));
-        } catch(e){}
+        recordComponent(path);
 
         // Record + tiny step to avoid immediately re-hitting the same plane
         path.lastHit = hit.object;
@@ -1596,15 +1570,8 @@ export function recompute(context) {
       }
       path.J = (el.jones ? el.jones(path.J, { dir: path.dir.clone(), basisUp: _cloneBasisUp(path) }) : path.J);
 
-      // Record output beam state for this element
-      try {
-        const metrics = computeBeamMetrics(path);
-        elementLastInfo.set(el.id, beamReadout(path, metrics, {
-          aoi_deg: aoi_deg_hit,
-          incomingDir: incomingDir_hit,
-          Irel: metrics.Irel,
-        }));
-      } catch(e) {}
+      recordComponent(path);
+      if (!canTrace(jNorm(path.J) / path.Jnorm)) break;
 
       path.lastHit = null;
       path.pts.push(path.pos.clone());
@@ -1617,7 +1584,10 @@ export function recompute(context) {
     completedPaths.push(path);
   }
 
-  reportInteractionCount?.(highestInteractionCount, maxInteractions);
+  reportInteractionCount?.(highestInteractionCount, maxInteractions, branchLimitReached);
+  if (branchLimitReached) {
+    for (const reading of meterLastInfo.values()) reading.branchLimitReached = true;
+  }
 
   // Draw ribbons
   completedPaths.forEach(p=>{
@@ -1638,11 +1608,6 @@ export function recompute(context) {
   // Refresh the selected meter when it receives a beam or loses its previous reading.
   if (selectedMeter?.type === 'multimeter' && (hadMeterReading || meterLastInfo.has(selectedMeter.id))) {
     refreshAfterRecompute();
-  }
-
-  if(removeImplicitAfter){
-    removeSourceByGroup(removeImplicitAfter.group);
-    tcontrols.detach();
   }
 
   if (causticSource) {

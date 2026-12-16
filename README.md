@@ -10,7 +10,7 @@
 
 ## Features
 
-*   **Build setups in 3D.** Drag components onto the table, then move and rotate them by hand or type exact positions and angles. Works with a mouse, trackpad or touch screen.
+*   **Build setups in 3D.** Drop an optical component from the Library onto a beam to center it at 0° incidence. Where several beams overlap, the nearest axis wins and the stronger beam breaks a tie. After placement you can move or rotate the component freely or type exact positions and angles.
 *   **Follow laser beams.** See where a Gaussian beam focuses and how large it is anywhere along its path, also after mirrors and beam splitters. Set the wavelength, waist, M² and astigmatism, or switch a source to a bundle of geometric rays.
 *   **Read exact values.** Select any component to see the beam it sends on: radius, wavefront curvature, waist size and position, Rayleigh range, wavelength, relative intensity and polarization (azimuth Ψ and ellipticity χ). Plot the beam caustic of a source in a dockable window.
 *   **Explore polarization.** Combine polarizers, half- and quarter-wave plates, Faraday rotators and polarizing beam splitters, and watch the polarization state change along the beam.
@@ -37,7 +37,13 @@ BeamBench traces every beam through the setup in 3D, including folded paths thro
 *   **Gaussian beams** are propagated with the **ABCD matrix formalism**. The beam is described by the complex beam parameter $q$, which encodes the spot size $w(z)$ and the wavefront radius of curvature $R(z)$; each element is a 2×2 ABCD matrix.
 *   **Polarization** uses **Jones calculus**: the field is a 2-element Jones vector, and polarizers, waveplates and rotators are 2×2 Jones matrices.
 *   **Glass surfaces** use **Snell's law** and the **Fresnel equations**; the refractive index of glass comes from the **Sellmeier equation** or tabulated data.
-*   **Gratings** use the grating equation for each spectral sample of a broadband source.
+*   **Nested glass** uses the innermost material at the source and restores the surrounding material as the beam leaves each solid.
+*   **Irises** integrate the Gaussian intensity over the opening, including elliptical beams, offsets and tilted apertures. This models transmitted power only. It does not simulate diffraction at the rim.
+*   **Gratings** preserve the direction component along the grooves. The listed angles are measured in the plane perpendicular to the grooves. For incidence in that plane, each order scales the Gaussian radius across the grooves by $\cos(\beta)/\cos(\alpha)$ and preserves the radius along them. The zero order keeps both radii. Exactly grazing orders are excluded from the paraxial model.
+*   **Component readouts** show the strongest individual output beam. For components with a substrate, the comparison includes losses at the back face. Thin lenses accept positive and negative focal lengths. A zero value restores the last valid setting, and opening a file with a zero focal length leaves the current bench intact.
+*   **Intensity threshold** in **Scene settings → Ray tracing** controls both calculation and display. The default is **0.04%** (relative intensity 0.0004). Each ray or spectral sample at or above the threshold continues. Weaker paths stop and contribute nothing to downstream detectors. Set the threshold to **0** to trace all nonzero paths within the other tracing limits. The setting is saved with each setup. Older files use the default.
+*   **Detectors** sum the relative intensities of all arriving paths and spectral samples without interference. The Inspector shows the strongest individual contribution's beam profile, wavelength, polarization and alignment. In ray mode the source intensity is per ray.
+*   **Ray bundles** share up to 800 launches per source across wavelengths and directions. The Inspector flags sampled grids and shows the number of rays traced per wavelength and direction. A separate branch limit bounds repeated splitting. If the status bar reports a branch limit, detector totals can be incomplete.
 
 The beam model is paraxial, so BeamBench is meant for learning, planning and quick checks rather than final optical design.
 

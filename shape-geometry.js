@@ -5,6 +5,15 @@
 
 // shape-geometry.js — polygon helpers shared by the shape editor and the setup sketch.
 
+export function pointInPolygon([x, y], points) {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const [xi, yi] = points[i], [xj, yj] = points[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
 /** Signed area (shoelace); the sign tells the winding in the points' own coordinate system. */
 export function polygonArea(points) {
   let sum = 0;

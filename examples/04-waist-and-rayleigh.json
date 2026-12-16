@@ -1,0 +1,117 @@
+{
+  "params": {
+    "beamWidthScale": 4,
+    "showGrid": true,
+    "showLabels": true,
+    "labelFontSize": 0.75
+  },
+  "sources": [
+    {
+      "props": {
+        "beamMode": "gaussian",
+        "label": "Set waist",
+        "wavelength_nm": 530,
+        "bandwidth_nm": 0,
+        "specSamples": 9,
+        "waist_w0_um": 200,
+        "rayleigh_mm": 355.65199851959926,
+        "forward_cm": 21,
+        "backward_cm": 0,
+        "intensity_rel": 1,
+        "M2": 1,
+        "rays_aperture_radius_mm": 1,
+        "rays_spacing_um": 600,
+        "rays_radius_um": 50,
+        "astigmatic": false,
+        "waistH_um": 200,
+        "waistV_um": 200,
+        "waistOffsetH_mm": 0,
+        "waistOffsetV_mm": 0,
+        "polPreset": "Linear X",
+        "customPolEx": "1+0i",
+        "customPolEy": "0+0i"
+      },
+      "lastEdited": "w0",
+      "position": [-0.014, 0, -0.1],
+      "quaternion": [0, 0, 0, 1],
+      "scale": [2, 2, 2]
+    },
+    {
+      "props": {
+        "beamMode": "gaussian",
+        "label": "Set range",
+        "wavelength_nm": 530,
+        "bandwidth_nm": 0,
+        "specSamples": 9,
+        "waist_w0_um": 200,
+        "rayleigh_mm": 355.65199851959926,
+        "forward_cm": 21,
+        "backward_cm": 0,
+        "intensity_rel": 1,
+        "M2": 1,
+        "rays_aperture_radius_mm": 1,
+        "rays_spacing_um": 600,
+        "rays_radius_um": 50,
+        "astigmatic": false,
+        "waistH_um": 200,
+        "waistV_um": 200,
+        "waistOffsetH_mm": 0,
+        "waistOffsetV_mm": 0,
+        "polPreset": "Linear X",
+        "customPolEx": "1+0i",
+        "customPolEy": "0+0i"
+      },
+      "lastEdited": "zR",
+      "position": [0.014, 0, -0.1],
+      "quaternion": [0, 0, 0, 1],
+      "scale": [2, 2, 2]
+    }
+  ],
+  "elements": [
+    {
+      "type": "thickLens",
+      "props": {
+        "label": "Glass",
+        "flat1": true,
+        "flat2": true,
+        "n": 1.5,
+        "thickness": 0.006
+      },
+      "position": [-0.014, 0, -0.103],
+      "quaternion": [0, 0, 0, 1],
+      "scale": [2, 2, 2]
+    },
+    {
+      "type": "thickLens",
+      "props": {
+        "label": "Glass",
+        "flat1": true,
+        "flat2": true,
+        "n": 1.5,
+        "thickness": 0.006
+      },
+      "position": [0.014, 0, -0.103],
+      "quaternion": [0, 0, 0, 1],
+      "scale": [2, 2, 2]
+    },
+    {
+      "type": "multimeter",
+      "props": {
+        "label": "Waist output"
+      },
+      "position": [-0.014, 0, 0.100001],
+      "quaternion": [0, 0, 0, 1],
+      "scale": [2, 2, 2]
+    },
+    {
+      "type": "multimeter",
+      "props": {
+        "label": "Range output"
+      },
+      "position": [0.014, 0, 0.100001],
+      "quaternion": [0, 0, 0, 1],
+      "scale": [2, 2, 2]
+    }
+  ],
+  "ruler": null
+}

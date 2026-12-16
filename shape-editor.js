@@ -6,7 +6,7 @@
 // shape-editor.js — draw a top-view outline (in mm) for a custom element that is extruded into the scene.
 // Coordinates: x runs along the beam (left → right, the element's +z), y across it (down = the element's +x).
 
-import { cornerAngles, cornerArc, formatAngle, polygonArea } from './shape-geometry.js?v=1.1.0';
+import { cornerAngles, cornerArc, formatAngle, polygonArea, pointInPolygon } from './shape-geometry.js?v=1.1.0';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const byId = id => document.getElementById(id);
@@ -113,15 +113,6 @@ function problem(points) {
 function bounds(points) {
   const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
   return { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
-}
-
-function pointInPolygon([x, y], points) {
-  let inside = false;
-  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
-    const [xi, yi] = points[i], [xj, yj] = points[j];
-    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
 }
 
 function closestOnSegment(p, a, b) {
