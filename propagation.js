@@ -158,41 +158,15 @@ function reflectAcrossHitNormal(dirv, hit, el){
   return dirv.clone().sub(n.multiplyScalar(2 * dirv.dot(n))).normalize();
 }
 
-function refractAcrossHitNormal(dirv, hit, n1, n2, el){
-  const nWorld = _hitWorldNormal(hit, el);
-  let n = nWorld.clone();
-  // Normal should point against incoming ray
-  if (dirv.dot(n) > 0) n.multiplyScalar(-1);
-
-  const eta  = n1 / n2;
-  const cosI = -dirv.dot(n);               // > 0 by construction
-  const sin2T = eta * eta * (1 - cosI * cosI);
-
-  if (sin2T > 1) {
-    // Total internal reflection: return *reflected* direction and flag it.
-    const reflDir = dirv.clone()
-      .sub(n.multiplyScalar(2 * dirv.dot(n)))
-      .normalize();
-    return { dir: reflDir, tir: true };
-  }
-
-  const cosT = Math.sqrt(1 - sin2T);
-  const dirOut = dirv.clone().multiplyScalar(eta)
-    .add(n.multiplyScalar(eta * cosI - cosT))
-    .normalize();
-
-  return { dir: dirOut, tir: false };
-}
-
 function _reflectVectorAcrossNormal(vec, normal){
   return vec.clone().sub(normal.clone().multiplyScalar(2 * vec.dot(normal)));
 }
 
-function turnBeam(path, newDir, oldDir = path.dir){
-  if (path.beamUp) {
-    const rotation = new THREE.Quaternion().setFromUnitVectors(oldDir, newDir);
-    path.beamUp = path.beamUp.clone().applyQuaternion(rotation);
-  }
+// Carry the transverse axes with the ray. Projecting the old vertical onto
+// the new section would add a spurious rotation on a compound tilt.
+function turnBeam(path, newDir, rotation = new THREE.Quaternion().setFromUnitVectors(path.dir, newDir)){
+  if (path.beamUp) path.beamUp = path.beamUp.clone().applyQuaternion(rotation);
+  path.basisUp = path.basisUp.clone().applyQuaternion(rotation);
   path.dir = newDir;
 }
 
@@ -221,7 +195,8 @@ function incidenceFrame(input, output, normal){
   return beam;
 }
 
-function transmitBeam(path, newDir, normal, nextMedia, n2, surface = null, context = {}){
+function transmitBeam(path, face, nextMedia, surface, context){
+  const { normal, n2, kt: newDir } = face;
   const n1 = path.nMedium;
   if (path.beamModel !== 'rays' && n1 !== n2) {
     let cosI = THREE.MathUtils.clamp(Math.abs(path.dir.dot(normal)), 1e-12, 1);
@@ -232,7 +207,8 @@ function transmitBeam(path, newDir, normal, nextMedia, n2, surface = null, conte
       ? surface.abcdTransmit(path.q, { ...context, n1, n2, cosI, cosT })
       : refractQ(path.q, n1, n2, Infinity, cosI, cosT);
   }
-  turnBeam(path, newDir);
+  turnBeam(path, newDir, face.transmitted.rotation);
+  path.J = face.transmitted.J;
   path.media = nextMedia;
   path.nMedium = n2;
 }
@@ -393,11 +369,10 @@ const _phaseDeg = c => THREE.MathUtils.radToDeg(Math.atan2(c.im, c.re));
 
 /**
  * Splits a beam at the local tangent plane into reflected and transmitted parts.
- * mode 'fresnel' uses the Fresnel equations for the beam's own polarization; mode 'ratio' reflects a fixed
- * power fraction R (mirror-like, as BeamBench's mirrors) and transmits the rest unchanged.
- * Total internal reflection always reflects everything.
+ * In ratio mode the amplitudes are polarization independent. Total internal
+ * reflection still uses the complex Fresnel phases in both modes.
  */
-function dielectricFace({ J, dir, basisUp, normal, n1, n2, mode, ratio }) {
+function dielectricFace({ J, dir, basisUp, nMedium: n1 }, normal, n2, mode = 'ratio', ratio = 0) {
   const k = dir.clone().normalize();
   const n = normal.clone().normalize();
   if (k.dot(n) > 0) n.negate();                       // n̂ points back into the incident medium
@@ -409,13 +384,13 @@ function dielectricFace({ J, dir, basisUp, normal, n1, n2, mode, ratio }) {
   const tir = sinT2 > 1;
   const kt = tir ? null : k.clone().multiplyScalar(eta).addScaledVector(n, eta * cosI - Math.sqrt(1 - sinT2)).normalize();
 
-  const inBasis = buildTransverseBasis(k, basisUp);
-  const reflectedUp = _reflectVectorAcrossNormal(inBasis.u, n);
-  const transmittedUp = inBasis.u;
-  const power = Math.max(1e-300, _abs2(J[0]) + _abs2(J[1]));
-  const out = { aoi_deg, tir, kr, kt, reflected: null, transmitted: null };
+  // Rotating k to kt about the s axis leaves s fixed and carries p into p'.
+  const rotation = kt && new THREE.Quaternion().setFromUnitVectors(k, kt);
+  const out = { normal, n2, aoi_deg, tir, kr, kt, reflected: null, transmitted: null };
 
-  if (mode === 'fresnel') {
+  if (mode === 'fresnel' || tir) {
+    const inBasis = buildTransverseBasis(k, basisUp);
+    const reflectedUp = _reflectVectorAcrossNormal(inBasis.u, n);
     const f = fresnelCoefficients(n1, n2, cosI);
     let s = new THREE.Vector3().crossVectors(k, n);
     if (s.lengthSq() < 1e-20) s = inBasis.u.clone();  // normal incidence: any transverse axis
@@ -427,20 +402,52 @@ function dielectricFace({ J, dir, basisUp, normal, n1, n2, mode, ratio }) {
     if (!tir) {
       const scale = Math.sqrt(f.flux);
       const tField = _addFields(_fieldAlong(f.ts.mul(Es).mul(scale), s), _fieldAlong(f.tp.mul(Ep).mul(scale), new THREE.Vector3().crossVectors(s, kt)));
-      out.transmitted = { J: _worldFieldToJones(tField, kt, transmittedUp), basisUp: _projectBasisUp(kt, transmittedUp) };
+      const transmittedUp = inBasis.u.clone().applyQuaternion(rotation);
+      out.transmitted = { J: _worldFieldToJones(tField, kt, transmittedUp), rotation };
     }
     out.Rs = _abs2(f.rs);
     out.Rp = _abs2(f.rp);
     if (tir) out.phase_deg = Math.abs(((_phaseDeg(f.rp) - _phaseDeg(f.rs) + 540) % 360) - 180);
   } else {
-    const R = tir ? 1 : Math.min(1, Math.max(0, ratio));
-    if (R > 0) out.reflected = { ..._reflectJonesWithBasis(J, k, kr, n, Math.sqrt(R), inBasis.u) };
-    if (R < 1) out.transmitted = { J: J.map(c => c.mul(Math.sqrt(1 - R))), basisUp: _projectBasisUp(kt, transmittedUp) };
-    out.Rs = out.Rp = R;
+    const R = Math.min(1, Math.max(0, ratio));
+    if (R > 0) out.reflected = _reflectJonesWithBasis(J, k, kr, n, Math.sqrt(R), basisUp);
+    if (R < 1) out.transmitted = { J: R === 0 ? J : J.map(c => c.mul(Math.sqrt(1 - R))), rotation };
+    out.Rs = out.Rp = out.R = R;
+    out.T = 1 - R;
+    return out;
   }
+  const power = Math.max(1e-300, _abs2(J[0]) + _abs2(J[1]));
   out.R = out.reflected ? (_abs2(out.reflected.J[0]) + _abs2(out.reflected.J[1])) / power : 0;
   out.T = out.transmitted ? (_abs2(out.transmitted.J[0]) + _abs2(out.transmitted.J[1])) / power : 0;
   return out;
+}
+
+// Apply one outgoing wave. A lens or a mirror substrate uses the same
+// dielectric interface as a glass block, with no ordinary surface loss.
+function applyDielectric(path, face, nextMedia, { reflected = face.tir, surface, ...context }) {
+  const { normal, n2 } = face;
+  const n1 = path.nMedium;
+  if (reflected) {
+    reflectBeamProfile(path, path, normal);
+    path.dir = face.kr;
+    path.J = face.reflected.J;
+    path.basisUp = face.reflected.basisUp;
+  } else {
+    transmitBeam(path, face, nextMedia, surface, context);
+  }
+  focusCylinder(path, face.cylinder, normal, n1, n2, reflected);
+}
+
+// Resolve the complex field in the splitter's own transverse frame. The
+// incident beam may have acquired a different vertical after any 3D fold.
+function splitPolarization(path, panelUp, transmitVertical) {
+  const up = buildTransverseBasis(path.dir, panelUp).u;
+  const field = _jonesToWorldField(path.J, path.dir, path.basisUp);
+  const [h, v] = _worldFieldToJones(field, path.dir, up);
+  const residual = 8 * Number.EPSILON * jNorm(path.J);
+  const horizontal = [Math.hypot(h.re, h.im) <= residual ? new Complex() : h, new Complex()];
+  const vertical = [new Complex(), Math.hypot(v.re, v.im) <= residual ? new Complex() : v];
+  return { up, transmitted: transmitVertical ? vertical : horizontal, reflected: transmitVertical ? horizontal : vertical };
 }
 
 /**
@@ -1043,20 +1050,10 @@ export function recompute(context) {
    * this path (returns true); two parts split into branches (returns false).
    * Record each candidate so an internal reflection cannot hide an exit.
    */
-  const passDielectricFace = (path, hit, face, normal, nextMedia, n2, record) => {
-    const n1 = path.nMedium;
-    const footprint = (n1 !== n2 || face.cylinder) && markFace(path, normal);
-    const configure = (target, part, kind) => {
-      if (kind === 'reflected') {
-        reflectBeamProfile(path, target, normal);
-        target.dir = face.kr.clone();
-        target.nMedium = n1;
-      } else {
-        transmitBeam(target, face.kt.clone(), normal, nextMedia, n2);
-      }
-      focusCylinder(target, face.cylinder, normal, n1, n2, kind === 'reflected');
-      target.J = part.J;
-      target.basisUp = part.basisUp;
+  const passDielectricFace = (path, hit, face, nextMedia, record) => {
+    const footprint = (path.nMedium !== face.n2 || face.cylinder) && markFace(path, face.normal);
+    const configure = (target, kind) => {
+      applyDielectric(target, face, nextMedia, { reflected: kind === 'reflected' });
       target.lastHit = hit.object;
       appendOutputSample(target, footprint);
     };
@@ -1065,13 +1062,13 @@ export function recompute(context) {
       .sort((a, b) => jNorm(b[1].J) - jNorm(a[1].J));   // strongest first
     if (parts.length === 1) {
       if (!canTrace(jNorm(parts[0][1].J) / path.Jnorm)) return false;
-      configure(path, parts[0][1], parts[0][0]);
+      configure(path, parts[0][0]);
       record(path);
       return true;
     }
-    parts.forEach(([kind, part]) => {
+    parts.forEach(([kind]) => {
       const branch = cloneBranch(path, kind === 'reflected' ? 'Reflected' : 'Transmitted');
-      configure(branch, part, kind);
+      configure(branch, kind);
       record(branch);
       enqueueBranch(branch);
     });
@@ -1235,17 +1232,13 @@ export function recompute(context) {
         // Faces by their local normal: −z touches the thin surface, +z is the back face, the rest are edges.
         const localZ = hit.face?.normal?.z ?? 0;
         if (Math.abs(localZ) < 0.5) break;                   // edge of the slab: absorbed, like lens edges
-        const n1 = path.nMedium ?? 1.0;
         const n2 = mediumIndex(nextMedium, getPathLambda(path) * 1e9);
         const backFace = localZ > 0;
         const normal = _hitWorldNormal(hit, el);
-        const face = dielectricFace({
-          J: path.J, dir: path.dir, basisUp: _cloneBasisUp(path), normal, n1, n2,
-          // The face against the thin surface is optically in contact with it: no reflection there.
-          mode: backFace && el.props.substrateFresnel ? 'fresnel' : 'ratio', ratio: 0
-        });
+        // The face touching the thin element is reflection-free below the critical angle.
+        const face = dielectricFace(path, normal, n2, backFace && el.props.substrateFresnel ? 'fresnel' : 'ratio');
         const leaving = currentMedium === el;
-        const continues = passDielectricFace(path, hit, face, normal, nextMedia, n2, target => {
+        const continues = passDielectricFace(path, hit, face, nextMedia, target => {
           // The element's readout shows the beam once it has left the substrate.
           if (!leaving || target.media.includes(el)) return;
           const input = target.substrateInput?.el === el ? target.substrateInput : null;
@@ -1261,13 +1254,9 @@ export function recompute(context) {
       if (el.type === "customShape") {
         // n at this beam's own wavelength, so spectral samples disperse.
         const lambdaNm = getPathLambda(path) * 1e9;
-        const n1 = path.nMedium ?? 1.0;
         const n2 = mediumIndex(nextMedium, lambdaNm);
         const normal = _hitWorldNormal(hit, el);
-        const face = dielectricFace({
-          J: path.J, dir: path.dir, basisUp: _cloneBasisUp(path), normal, n1, n2,
-          mode: el.props.surface === 'fresnel' ? 'fresnel' : 'ratio', ratio: Number(el.props.reflectance) || 0
-        });
+        const face = dielectricFace(path, normal, n2, el.props.surface, Number(el.props.reflectance) || 0);
         face.cylinder = cylinderAtHit(hit, normal, path.dir);
 
         // Each split inherits its own surface history. Older readings must
@@ -1284,7 +1273,7 @@ export function recompute(context) {
         };
         const faces = logFace(el, nextMedium === el);
         if (nextMedium !== el && nextMedium?.type === 'customShape' && !path.media.includes(nextMedium) && face.T > 0) logFace(nextMedium, true);
-        const continues = passDielectricFace(path, hit, face, normal, nextMedia, n2, target => {
+        const continues = passDielectricFace(path, hit, face, nextMedia, target => {
           recordOutput(el, target, { incidence_deg: face.aoi_deg, faces,
             glass: { lambda_nm: lambdaNm, n: mediumIndex(el, lambdaNm) } });
         });
@@ -1316,39 +1305,24 @@ export function recompute(context) {
 
       /* ---------- Beam Splitter / PBS ---------- */
       if(el.type === "beamSplitter"){
-        const isPBS = !!el.props.polarizing;
-        const wantTransmit = (el.props.polTransmit === "Vertical");
+        const R = Math.min(1, Math.max(0, el.props.R ?? 0.5));
+        const split = el.props.polarizing && splitPolarization(path,
+          new THREE.Vector3(0, 1, 0).applyQuaternion(qW_hit), el.props.polTransmit === 'Vertical');
 
         const transmitted = cloneBranch(path, 'Transmitted');
-        transmitted.dir = path.dir.clone();
-        transmitted.lastHit = hit.object; // Prevent back-face reflection
-        if(isPBS){
-          transmitted.J = wantTransmit ? [ new Complex(0,0), path.J[1].clone() ]
-                                       : [ path.J[0].clone(), new Complex(0,0) ];
-        } else {
-          const R = Math.min(1, Math.max(0, el.props.R ?? 0.5));
-          const T = 1 - R;
-          transmitted.J = [ path.J[0].mul(Math.sqrt(T)), path.J[1].mul(Math.sqrt(T)) ];
-        }
+        transmitted.lastHit = hit.object;
+        if (split) transmitted.basisUp = split.up;
+        transmitted.J = split ? split.transmitted : path.J.map(c => c.mul(Math.sqrt(1 - R)));
         appendOutputSample(transmitted);
 
         const reflected = cloneBranch(path, 'Reflected');
-        reflected.dir = reflectAcrossElementNormal(path.dir, el);
+        reflected.dir = path.dir.clone().reflect(nWorld_hit).normalize();
         reflected.lastHit = hit.object;
-        const reflectNormal = _elementWorldNormal(el);
-        reflectBeamProfile(path, reflected, reflectNormal);
-        if(isPBS){
-          const reflectedInputJ = wantTransmit ? [ path.J[0].clone(), new Complex(0,0) ]
-                                               : [ new Complex(0,0), path.J[1].clone() ];
-          const reflectedPol = _reflectJonesWithBasis(reflectedInputJ, path.dir, reflected.dir, reflectNormal, 1, _cloneBasisUp(path));
-          reflected.J = reflectedPol.J;
-          reflected.basisUp = reflectedPol.basisUp;
-        } else {
-          const R = Math.min(1, Math.max(0, el.props.R ?? 0.5));
-          const reflectedPol = _reflectJonesWithBasis(path.J, path.dir, reflected.dir, reflectNormal, Math.sqrt(R), _cloneBasisUp(path));
-          reflected.J = reflectedPol.J;
-          reflected.basisUp = reflectedPol.basisUp;
-        }
+        reflectBeamProfile(path, reflected, nWorld_hit);
+        const reflectedPol = _reflectJonesWithBasis(split ? split.reflected : path.J,
+          path.dir, reflected.dir, nWorld_hit, split ? 1 : Math.sqrt(R), transmitted.basisUp);
+        reflected.J = reflectedPol.J;
+        reflected.basisUp = reflectedPol.basisUp;
         appendOutputSample(reflected);
 
         if (jNorm(transmitted.J) > 0) recordComponent(transmitted);
@@ -1402,33 +1376,16 @@ export function recompute(context) {
   let reflectedFocalLengths = null;
 
   // ===== Transmitted branch (Snell) =====
-    if (T > 0) {
-  transmitted = cloneBranch(path, refl > 0 ? 'Transmitted' : undefined);
-
-  if (isCurvedMirror) {
-    // Use Snell's law through the local spherical surface,
-    // but handle total internal reflection when it occurs.
-    const n2 = mediumIndex(nextMedium, getPathLambda(path) * 1e9);
-    const { dir: newDir, tir } = refractAcrossHitNormal(path.dir, hit, nCurr, n2, el);
-    const normal = _hitWorldNormal(hit, el);
-    if (tir) {
-      reflectBeamProfile(path, transmitted, normal);
-      transmitted.dir = newDir;
-    } else {
-      transmitBeam(transmitted, newDir, normal, nextMedia, n2, el, { surfaceKind, exiting: isInsideMirror });
+  if (T > 0) {
+    transmitted = cloneBranch(path, refl > 0 ? 'Transmitted' : undefined);
+    transmitted.J = path.J.map(c => c.mul(Math.sqrt(T)));
+    if (isCurvedMirror) {
+      const n2 = mediumIndex(nextMedium, getPathLambda(path) * 1e9);
+      const normal = _hitWorldNormal(hit, el);
+      const face = dielectricFace(transmitted, normal, n2);
+      applyDielectric(transmitted, face, nextMedia, { surface: el, surfaceKind, exiting: isInsideMirror });
     }
-  } else {
-    // Flat mirror transmission: no refraction or focusing
-    transmitted.dir = path.dir.clone();
-    transmitted.nMedium = path.nMedium;
-  }
-
-  transmitted.basisUp = _projectBasisUp(transmitted.dir, transmitted.basisUp);
-  transmitted.lastHit = hit.object;
-  transmitted.J = [
-    path.J[0].mul(Math.sqrt(T)),
-    path.J[1].mul(Math.sqrt(T))
-  ];
+    transmitted.lastHit = hit.object;
     appendOutputSample(transmitted);
     enqueueBranch(transmitted);
   }
@@ -1490,14 +1447,8 @@ export function recompute(context) {
         const flat = front ? el.props.flat1 : el.props.flat2;
         const radius = flat ? 0 : Math.abs(front ? el.props.R1 : el.props.R2);
         const footprint = nCurr !== n2 && markFace(path, normal, radius);
-        const { dir: newDir, tir } = refractAcrossHitNormal(path.dir, hit, nCurr, n2, el);
-        if (tir) {
-          reflectBeamProfile(path, path, normal);
-          path.dir = newDir;
-        } else {
-          transmitBeam(path, newDir, normal, nextMedia, n2, el, { surfaceKind, dirSign });
-        }
-        path.basisUp = _projectBasisUp(path.dir, _cloneBasisUp(path));
+        const face = dielectricFace(path, normal, n2);
+        applyDielectric(path, face, nextMedia, { surface: el, surfaceKind, dirSign });
 
         recordComponent(path);
 
@@ -1519,6 +1470,13 @@ export function recompute(context) {
         const inputBeam = path.beamModel === 'rays' ? null
           : beamInFrame(path, buildTransverseBasis(path.dir, grooves).u);
 
+        // Start from the ideal zero order, then rotate its transverse frame
+        // into each diffracted direction. Reflective order zero acts as a mirror.
+        const referenceDir = isReflective ? path.dir.clone().reflect(nWorld_hit).normalize() : path.dir;
+        const reference = isReflective
+          ? _reflectJonesWithBasis(path.J, path.dir, referenceDir, nWorld_hit, gain, path.basisUp)
+          : { J: path.J.map(c => c.mul(gain)), basisUp: path.basisUp };
+
         for (const o of orders) {
           // If the visibility for this order is explicitly set to false, skip it.
           // If it's undefined, it defaults to visible.
@@ -1526,35 +1484,20 @@ export function recompute(context) {
               continue;
           }
           const branch = cloneBranch(path, `Order ${o.m}`);
-          if (o.m !== 0 && inputBeam) {
-            branch.dir = o.dir.clone();
-            branch.beamUp = buildTransverseBasis(branch.dir, grooves).u;
-            branch.astigmaticAxes = ['T', 'S'];
-            branch.q = inputBeam.stretchTangential(o.magnification, o.shear);
-          } else if (isReflective && path.beamUp) {
-            reflectBeamProfile(path, branch, _elementWorldNormal(el));
-            turnBeam(branch, o.dir.clone(), reflectAcrossElementNormal(path.dir, el));
+          branch.dir = referenceDir;
+          branch.basisUp = reference.basisUp;
+          branch.J = reference.J;
+          if (o.m === 0) {
+            if (isReflective) reflectBeamProfile(path, branch, nWorld_hit);
           } else {
-            turnBeam(branch, o.dir.clone(), path.dir);
+            turnBeam(branch, o.dir);
+            if (inputBeam) {
+              branch.beamUp = buildTransverseBasis(branch.dir, grooves).u;
+              branch.astigmaticAxes = ['T', 'S'];
+              branch.q = inputBeam.stretchTangential(o.magnification, o.shear);
+            }
           }
-          branch.basisUp = _projectBasisUp(branch.dir, branch.basisUp);
-          branch.lastHit = hit.object; // Prevent back-face reflection/transmission
-
-          if (isReflective) {
-            // Mirror-like polarization behavior on reflection:
-            // Ex gets a - sign, Ey gets a + sign (same as your mirror block)
-            const phase = 1;
-            branch.J = [
-              path.J[0].mul(gain * phase),
-              path.J[1].mul(gain * (-1 * phase))
-            ];
-          } else {
-            // Transmissive: pass Jones unchanged (just scale amplitude)
-            branch.J = [
-              path.J[0].mul(gain),
-              path.J[1].mul(gain)
-            ];
-          }
+          branch.lastHit = hit.object;
 
           appendOutputSample(branch);
 
@@ -1634,7 +1577,6 @@ export function recompute(context) {
           .add(v.clone().multiplyScalar(sv2))
           .normalize();
         turnBeam(path, newDir);
-        path.basisUp = _projectBasisUp(path.dir, _cloneBasisUp(path));
 
         
         recordComponent(path);

@@ -2241,6 +2241,7 @@ function renderElementInspector(selObj) {
 
         const transmitCtrl = elFolder.add(ui, "bs_transmit", ["Vertical", "Horizontal"]).name("PBS transmits")
             .onChange(v => { e.props.polTransmit = v; updateElementLabel(e); GizmoUI.correctLabelScale(e.mesh, params.labelFontSize); doRecompute(); refreshAfterRecompute(); State.pushHistory(); });
+        transmitCtrl.title('Vertical follows the splitter’s local Y axis projected perpendicular to the incoming beam. Horizontal is perpendicular to both the beam and that vertical.');
 
         polCtrl.onChange(v => {
             e.props.polarizing = !!v;
