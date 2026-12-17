@@ -63,7 +63,7 @@ function fitLabel(label, owner, obstacles, optics, beams) {
       // Prefer positions that are easy to associate with the owning component.
       score += Math.min(60, Math.max(0, ownDistance + 10 - closestOther(point, owner, optics)) * 1.4);
       if (score >= bestScore) return;
-      if (beams.some(([a, b]) => segmentHits(padded, a, b))) score += 38;
+      if (beams.some(([a, b, radius]) => segmentHits(radius ? grow(padded, radius) : padded, a, b))) score += 38;
       if (score + 0.01 < bestScore) {
         best = box;
         bestScore = score;

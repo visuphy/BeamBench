@@ -10,6 +10,7 @@ export const sketchSize = { width: 1120, height: 720 };
 export const sketchTextLineHeight = 1.2;
 const { width, height } = sketchSize;
 const colors = { ink: '#192943', label: '#000000', muted: '#52627a', blue: '#176485', glass: '#ddf2fb', violet: '#6d43a4' };
+const GLASS_FILL_OPACITY = 0.55;
 const shortNumber = value => String(Number(Number(value).toPrecision(5)));
 
 export function svgNode(tag, attributes = {}, text) {
@@ -111,11 +112,16 @@ export function captureDiagram(sources, elements, segments) {
     items: [
       ...sources.map(source => opticalItem('source', source.group, source.props)),
       ...elements.map(element => {
+        if (element.type === 'customShape' && element.outline) {
+          return opticalItem(element.type, element.mesh, { ...element.props, points: element.outline.renderPoints });
+        }
         const props = element.type === 'iris' ? { ...element.props, apertureDiameter: element.apertureDiameter } : element.props;
         return opticalItem(element.type, element.mesh, props);
       })
     ],
-    beams: segments.map(({ from, to, color, rays }) => ({ x1: from.z, y1: from.x, x2: to.z, y2: to.x, color, rays }))
+    beams: segments.map(({ from, to, color, rays, caustic }) => ({
+      x1: from.z, y1: from.x, x2: to.z, y2: to.x, color, rays, caustic
+    }))
   };
 }
 
@@ -162,23 +168,135 @@ function clipBeam(x1, y1, x2, y2, box) {
     }
   }
   if (start >= end || Math.hypot(dx, dy) * (end - start) < 0.1) return null;
-  return [x1 + dx * start, y1 + dy * start, x1 + dx * end, y1 + dy * end].map(round);
+  const line = [x1 + dx * start, y1 + dy * start, x1 + dx * end, y1 + dy * end];
+  return { line, start, end };
 }
 
 const round = value => Math.round(value * 100) / 100;
 
-// Filled chevrons at segment midpoints show which way the light travels.
+// Convert only the drawing coordinates to pixels. The two axial distances
+// in Rayleigh ranges use the actual 3D path, including any clipped tail.
+function clippedCaustic(profile, frame, { line, start, end }) {
+  const { offset, length, rayleigh, w0, startFace, endFace } = profile;
+  const face = f => f && {
+    x: frame.x(f.x), y: frame.y(f.y), dx: frame.scale * f.dx, dy: frame.scale * f.dy
+  };
+  return {
+    line, waist: w0 * frame.scale,
+    z0: (offset + start * length) / rayleigh, z1: (offset + end * length) / rayleigh,
+    first: start === 0 ? face(startFace) : null, last: end === 1 ? face(endFace) : null
+  };
+}
+
+// Draw a filled 1/e² envelope with open side strokes. Closing the strokes
+// would draw a crossbar through the beam at every optical surface.
+export function causticPaths(profiles, factor) {
+  const areas = [], edges = [];
+  for (const { line, waist, z0, z1, first, last } of profiles) {
+    const [x, y, x2, y2] = line;
+    const dx = x2 - x, dy = y2 - y, length = Math.hypot(dx, dy);
+    const nx = -dy / length, ny = dx / length;
+    const radius = t => factor * waist * Math.hypot(1, z0 + (z1 - z0) * t);
+    const left = [], right = [];
+    const point = (px, py) => `${round(px)} ${round(py)}`;
+    const overhang = face => face ? factor * Math.abs(face.dx * dx + face.dy * dy) / length : 0;
+    const start = overhang(first), end = length - overhang(last);
+    function section(t, r) {
+      // Omit transverse sections that would fold over the tilted end cuts.
+      if (t > 0 && t < 1 && (t * length <= start || t * length >= end)) return;
+      const face = t === 0 ? first : t === 1 ? last : null;
+      const cx = face ? face.x : x + dx * t, cy = face ? face.y : y + dy * t;
+      const sign = face && face.dx * nx + face.dy * ny < 0 ? -1 : 1;
+      const rx = face ? sign * factor * face.dx : nx * r;
+      const ry = face ? sign * factor * face.dy : ny * r;
+      left.push(point(cx + rx, cy + ry));
+      right.push(point(cx - rx, cy - ry));
+    }
+
+    // Include the waist exactly, then refine curved portions to subpixel
+    // accuracy even if a narrow focus occupies very little of the segment.
+    function trace(a, ra, b, rb, depth = 0) {
+      const mid = (a + b) / 2, rm = radius(mid);
+      if (depth < 12 && (ra + rb) / 2 - rm > 0.06) {
+        trace(a, ra, mid, rm, depth + 1);
+        trace(mid, rm, b, rb, depth + 1);
+      } else {
+        section(b, rb);
+      }
+    }
+    section(0, radius(0));
+    if (z0 < 0 && z1 > 0) {
+      const focus = -z0 / (z1 - z0);
+      trace(0, radius(0), focus, radius(focus));
+      trace(focus, radius(focus), 1, radius(1));
+    } else {
+      trace(0, radius(0), 1, radius(1));
+    }
+    const a = left.join(' L '), b = right.reverse().join(' L ');
+    areas.push(`M ${a} L ${b} Z`);
+    edges.push(`M ${a} M ${b}`);
+  }
+  return { area: areas.join(' '), edges: edges.join(' ') };
+}
+
 const ARROW_MIN_SEGMENT = 70;
-function directionArrows(lines, placed) {
+const ARROW_OFFSET = 14; // 18 px clear between two 10 px chevrons
+
+function placeBeamArrows(groups) {
+  const unique = new Map();
+  for (const { segments, rays, arrows } of groups.values()) {
+    if (rays) continue;
+    for (const [x1, y1, x2, y2] of segments.values()) {
+      const length = Math.hypot(x2 - x1, y2 - y1);
+      if (length < ARROW_MIN_SEGMENT) continue;
+      const ux = (x2 - x1) / length, uy = (y2 - y1) / length;
+      const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+      const key = `${Math.round(mx)},${Math.round(my)},${Math.round(ux * 8)},${Math.round(uy * 8)}`;
+      if (unique.has(key)) continue;
+      const arrow = { mx, my, ux, uy, half: length / 2 };
+      unique.set(key, arrow);
+      arrows.push(arrow);
+    }
+  }
+
+  // Process full passes first. A beam bouncing between two mirrors can
+  // also have shorter first and last passes along the same path.
+  const candidates = [...unique.values()].sort((a, b) => b.half - a.half);
+  for (const [i, a] of candidates.entries()) {
+    if (a.hidden) continue;
+    for (let j = i + 1; j < candidates.length; j++) {
+      const b = candidates[j];
+      const alignment = a.ux * b.ux + a.uy * b.uy;
+      if (b.hidden || b.offset != null || Math.abs(alignment) < 0.9999) continue;
+      const dx = b.mx - a.mx, dy = b.my - a.my;
+      if (Math.abs(dx * a.uy - dy * a.ux) > 2 || Math.abs(dx * b.uy - dy * b.ux) > 2) continue;
+      const distance = dx * a.ux + dy * a.uy;
+      if (alignment > 0) {
+        // A shorter pass can retrace a whole section or just its arrow.
+        const contained = Math.abs(distance) + b.half <= a.half + 0.5;
+        if (a.offset != null && (contained || Math.abs(distance - a.offset) + 5 <= b.half)) b.hidden = true;
+        continue;
+      }
+
+      // Place each arrow on its incoming side of the shared midpoint.
+      // The return arrow then sits closer to the reflector in any orientation.
+      if (a.offset != null) continue;
+      const start = Math.max(-a.half, distance - b.half);
+      const end = Math.min(a.half, distance + b.half);
+      if (end - start < 2 * ARROW_OFFSET + 20) continue;
+      const middle = (start + end) / 2;
+      a.offset = middle - ARROW_OFFSET;
+      b.offset = distance - middle - ARROW_OFFSET;
+    }
+  }
+}
+
+function directionArrows(arrows) {
   let d = '';
-  for (const [x1, y1, x2, y2] of lines) {
-    const length = Math.hypot(x2 - x1, y2 - y1);
-    if (length < ARROW_MIN_SEGMENT) continue;
-    const ux = (x2 - x1) / length, uy = (y2 - y1) / length;
-    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
-    const key = `${Math.round(mx)},${Math.round(my)},${Math.round(ux * 8)},${Math.round(uy * 8)}`;
-    if (placed.has(key)) continue;
-    placed.add(key);
+  for (const arrow of arrows) {
+    if (arrow.hidden) continue;
+    const { ux, uy, offset = 0 } = arrow;
+    const mx = arrow.mx + ux * offset, my = arrow.my + uy * offset;
     const tip = [mx + ux * 5, my + uy * 5], back = [mx - ux * 5, my - uy * 5];
     d += `M ${round(tip[0])} ${round(tip[1])} L ${round(back[0] - uy * 4.6)} ${round(back[1] + ux * 4.6)} `
       + `L ${round(back[0] + ux * 1.6)} ${round(back[1] + uy * 1.6)} L ${round(back[0] + uy * 4.6)} ${round(back[1] - ux * 4.6)} Z `;
@@ -189,14 +307,21 @@ function directionArrows(lines, placed) {
 function beamMarks(beams, frame, box) {
   const groups = new Map();
   for (const beam of beams) {
-    const segment = clipBeam(frame.x(beam.x1), frame.y(beam.y1), frame.x(beam.x2), frame.y(beam.y2), box);
-    if (!segment) continue;
+    const clip = clipBeam(frame.x(beam.x1), frame.y(beam.y1), frame.x(beam.x2), frame.y(beam.y2), box);
+    if (!clip) continue;
+    const segment = clip.line.map(round);
     const key = `${beam.color}:${beam.rays}`;
-    if (!groups.has(key)) groups.set(key, { segments: new Map(), color: beam.color, rays: beam.rays });
-    groups.get(key).segments.set(segment.join(','), segment);
+    if (!groups.has(key)) groups.set(key, { segments: new Map(), profiles: new Map(), color: beam.color, rays: beam.rays, arrows: [] });
+    const group = groups.get(key);
+    group.segments.set(segment.join(','), segment);
+    if (beam.caustic && !beam.rays) {
+      // Coincident centre lines can have different waists on separate passes.
+      const profile = clippedCaustic(beam.caustic, frame, clip);
+      group.profiles.set(JSON.stringify(profile), profile);
+    }
   }
-  const placed = new Set();
-  return [...groups.values()].map(({ segments, color, rays }, index) => {
+  placeBeamArrows(groups);
+  return [...groups.values()].map(({ segments, profiles, color, rays, arrows: positions }, index) => {
     // Darken the viewport's wavelength colors for legibility on white paper.
     const rgb = `rgb(${[16, 8, 0].map(shift => Math.round(((color >> shift) & 255) * 0.65)).join(',')})`;
     const lines = [...segments.values()];
@@ -205,9 +330,9 @@ function beamMarks(beams, frame, box) {
       fill: 'none', 'stroke-linecap': 'round', stroke: rgb,
       'stroke-width': rays ? 1.15 : 2.4, 'stroke-opacity': rays ? 0.5 : 0.88
     });
-    const arrowPath = rays ? '' : directionArrows(lines, placed);
+    const arrowPath = directionArrows(positions);
     const arrows = arrowPath ? svgNode('path', { d: arrowPath, fill: rgb, stroke: 'none', 'data-beam-arrows': '' }) : null;
-    return { id: `beam-${index}`, kind: 'beam', x: 0, y: 0, graphic, arrows, segments: lines };
+    return { id: `beam-${index}`, kind: 'beam', x: 0, y: 0, graphic, arrows, segments: lines, caustics: [...profiles.values()] };
   });
 }
 
@@ -243,7 +368,7 @@ function componentSymbol(item, scale) {
     group.append(svgNode('rect', { x, y, width: w, height: h, rx: 2, fill, stroke, ...extra }));
   if (item.substrate > 0) {
     // The substrate plate, to scale, behind the element's surface (its facing side, +x here).
-    rect(0, -s, Math.max(1, item.substrate * scale), 2 * s, colors.glass, colors.blue, { rx: 0.5, 'stroke-width': 1.2, 'fill-opacity': 0.55, 'data-substrate': '' });
+    rect(0, -s, Math.max(1, item.substrate * scale), 2 * s, colors.glass, colors.blue, { rx: 0.5, 'stroke-width': 1.2, 'fill-opacity': GLASS_FILL_OPACITY, 'data-substrate': '' });
   }
   switch (type) {
     case 'source': {
@@ -268,7 +393,7 @@ function componentSymbol(item, scale) {
       const t = item.thickness * scale;
       const frontEdge = surfacePoints(y => sagPx(y, front, scale), -s, s);
       const backEdge = surfacePoints(y => t + sagPx(y, back, scale), s, -s);
-      path(`M ${frontEdge.join(' L ')} L ${backEdge.join(' L ')} Z`, colors.blue, colors.glass);
+      path(`M ${frontEdge.join(' L ')} L ${backEdge.join(' L ')} Z`, colors.blue, colors.glass, { 'fill-opacity': GLASS_FILL_OPACITY });
       break;
     }
     case 'mirror': {
@@ -288,7 +413,8 @@ function componentSymbol(item, scale) {
       // The drawn outline at true scale; mostly reflecting shapes take the mirror's silver look.
       const [stroke, fill] = item.mirrorLike ? ['#3d4f66', '#bfd0e1'] : [colors.blue, colors.glass];
       const points = item.outline.points.map(([x, y]) => [x * scale, y * scale]);
-      path(`${points.map(([x, y], i) => `${i ? 'L' : 'M'} ${round(x)} ${round(y)}`).join(' ')} Z`, stroke, fill, { 'stroke-width': 1.6 });
+      path(`${points.map(([x, y], i) => `${i ? 'L' : 'M'} ${round(x)} ${round(y)}`).join(' ')} Z`, stroke, fill,
+        { 'stroke-width': 1.6, 'fill-opacity': GLASS_FILL_OPACITY });
       // Corner arcs (their values are separate text marks, so they stay upright and movable).
       if (item.outline.upright) {
         for (const corner of cornerAngles(points)) {

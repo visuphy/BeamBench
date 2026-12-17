@@ -58,7 +58,7 @@ export function setupCausticWindow(panel, { onClose, onDocumentChange }) {
       returnFocus = document.activeElement;
       if (!floatingRect) {
         const { width, height } = bounds();
-        const size = { width: Math.min(700, width - 2 * margin), height: Math.min(530, height - 2 * margin) };
+        const size = { width: Math.min(850, width - 2 * margin), height: Math.min(660, height - 2 * margin) };
         applyFloatingRect({ ...size, x: (width - size.width) / 2, y: (height - size.height) / 2 });
       }
       panel.hidden = false;

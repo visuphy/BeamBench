@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import * as THREE from 'three';
 import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
+import { onMinorArc } from './curved-outline.js?v=1.1.0';
 
 // Radius of a circular or elliptical beam in the direction of a transverse offset.
 function radiusAlong(width, dir, offset) {
@@ -14,15 +15,37 @@ function radiusAlong(width, dir, offset) {
 
 // A drawn prism can have a sloping entrance face. Find the face normal
 // nearest local +Z whose perpendicular through the centre lands on that face.
-function entranceAngle(points) {
+function entranceAngle({ props, outline }) {
+  const points = outline?.points ?? props.points;
   let best = Math.PI;
+  const consider = (z, x) => {
+    const angle = Math.atan2(-x, -z);
+    if (Math.abs(angle) < Math.abs(best)) best = angle;
+  };
   for (let i = 0; i < points.length; i++) {
+    const edge = outline?.edges?.[i];
+    const arc = outline?.circle ?? edge?.arc;
+    if (arc) {
+      // The normal to an arc must pass through its centre of curvature.
+      const { x: z, y: x, r } = arc;
+      const d = Math.hypot(z, x);
+      if (d < 1e-12) {
+        if (!edge || onMinorArc(edge, -r, 0)) return 0;
+        consider(edge.x + edge.dx / 2, edge.y + edge.dy / 2);
+      } else {
+        for (const sign of [-1, 1]) {
+          const u = sign * r * z / d, v = sign * r * x / d;
+          if (!edge || onMinorArc(edge, u, v)) consider(z + u, x + v);
+        }
+      }
+      if (!edge) break;
+      continue;
+    }
     const [z, x] = points[i], [z2, x2] = points[(i + 1) % points.length];
     const dz = z2 - z, dx = x2 - x;
     const t = -(x * dx + z * dz) / (dx * dx + dz * dz);
     if (!(t >= 0 && t <= 1)) continue;
-    const angle = Math.atan2(-(x + t * dx), -(z + t * dz));
-    if (Math.abs(angle) < Math.abs(best)) best = angle;
+    consider(z + t * dz, x + t * dx);
   }
   return best === Math.PI ? 0 : best;
 }
@@ -87,7 +110,7 @@ export function alignDroppedElement(el, ribbons, pointerRay) {
   const { x, y, z } = best.dir;
   mesh.position.copy(best.point);
   mesh.rotation.set(-Math.atan2(y, Math.hypot(x, z)), Math.atan2(x, z), 0, 'YXZ');
-  if (el.type === 'customShape') mesh.rotateY(-entranceAngle(el.props.points));
+  if (el.type === 'customShape') mesh.rotateY(-entranceAngle(el));
   mesh.updateMatrixWorld(true);
   return true;
 }

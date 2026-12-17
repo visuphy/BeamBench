@@ -5,12 +5,12 @@
 
 // ribbon.js — gaussian beam ribbon mesh
 import * as THREE from 'three';
-import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
+import { beamSectionAxes, curveFaceOffset } from './beam-frame.js?v=1.1.0';
 
 const MAX_FLOAT32 = 3.4028234663852886e38;
 
 // Build a colored, cylindrical ribbon from centerline samples
-export function buildRibbon(points, dirs, widths, amps, beamWidthScale=120, baseColor=0x58a6ff, radialSegments=16){
+export function buildRibbon(points, dirs, widths, amps, beamWidthScale=120, baseColor=0x58a6ff, radialSegments=16, faces){
   if (points.length < 2 || !amps.some(amp => amp > 0)) return null;
 
   const scale = beamWidthScale;
@@ -19,36 +19,60 @@ export function buildRibbon(points, dirs, widths, amps, beamWidthScale=120, base
   const rings = [];
   for(let i=0; i<points.length; i++){
     const currentRing = [];
-    const p = points[i];
-    const d = dirs[i].clone().normalize();
-    const width = widths[i];
-    let xAxis, yAxis;
-    if (typeof width === 'number') {
-      const radius = Math.max(1e-6, width);
-      xAxis = new THREE.Vector3(-d.z, 0, d.x).normalize().multiplyScalar(radius);
-      yAxis = new THREE.Vector3().crossVectors(d, xAxis);
-    } else {
-      const { u, v } = buildTransverseBasis(d, width.up);
-      const { xx, xy, yy } = width;
-      // The positive square root maps the unit circle to the intensity ellipse.
-      const root = Math.sqrt(Math.max(0, xx * yy - xy * xy));
-      const factor = 1 / (Math.sqrt(xx + yy + 2 * root) || 1);
-      xAxis = v.clone().multiplyScalar((xx + root) * factor).addScaledVector(u, xy * factor);
-      yAxis = u.clone().multiplyScalar((yy + root) * factor).addScaledVector(v, xy * factor);
+    const face = faces?.get(points[i]);
+    const p = face?.point ?? points[i];
+    const d = face?.dir ?? dirs[i];
+    const width = face?.width ?? widths[i];
+    const displayWidth = typeof width === 'number' ? Math.max(1e-6, width) : width;
+    const { xAxis, yAxis } = beamSectionAxes(displayWidth, d, face?.normal);
+    // Reflection reverses its winding as seen along the outgoing direction.
+    if (face && d.dot(face.normal) * dirs[i].dot(face.normal) < 0) yAxis.negate();
+
+    // If magnification takes part of the footprint past the sphere's
+    // silhouette, magnify the last complete ring instead of bending some
+    // vertices around the sphere while leaving others on the tangent plane.
+    let cutScale = scale;
+    if (face?.sphereRadius && scale > 1) {
+      const cos = Math.abs(d.dot(face.normal));
+      const sin = Math.sqrt(Math.max(0, 1 - cos * cos));
+      const limit = face.sphereRadius * cos / (1 + sin);
+      const extent = Math.hypot(xAxis.length(), yAxis.length());
+      cutScale = Math.min(scale, Math.max(1, limit / extent));
     }
 
     // Sample the circular or elliptical ring.
+    let sag = 0;
     for(let j=0; j<radialSegments; j++){
       const angle = (j / radialSegments) * 2 * Math.PI;
       const cosAngle = Math.cos(angle);
       const sinAngle = Math.sin(angle);
 
-      const vertex = p.clone().addScaledVector(xAxis, cosAngle * scale).addScaledVector(yAxis, sinAngle * scale);
-      currentRing.push(vertex);
+      const offset = xAxis.clone().multiplyScalar(cosAngle * cutScale).addScaledVector(yAxis, sinAngle * cutScale);
+      if (face?.sphereRadius) {
+        curveFaceOffset(face, offset);
+        if (cutScale !== scale) offset.multiplyScalar(scale / cutScale);
+        sag = Math.max(sag, Math.abs(offset.dot(face.normal)));
+      }
+      currentRing.push(offset.add(p));
     }
-    rings.push(currentRing);
+    rings.push({ vertices: currentRing, xAxis, yAxis, face, sag });
   }
 
+  // A transverse ring close to an oblique cut can protrude through the
+  // interface, particularly at large display scales. Span it in one step.
+  for (const [i, ring] of rings.entries()) {
+    if (!ring?.face) continue;
+    const { normal } = ring.face;
+    for (const step of [-1, 1]) {
+      for (let j = i + step; j > 0 && j < rings.length - 1; j += step) {
+        const near = rings[j];
+        if (!near || near.face || points[j].distanceToSquared(points[j + step]) < 1e-20) break;
+        const gap = Math.abs(points[j].clone().sub(points[i]).dot(normal));
+        if (gap > ring.sag + scale * Math.hypot(near.xAxis.dot(normal), near.yAxis.dot(normal))) break;
+        rings[j] = null;
+      }
+    }
+  }
 
   const base = new THREE.Color(baseColor);
   const verts = [], cols = [];
@@ -63,19 +87,32 @@ export function buildRibbon(points, dirs, widths, amps, beamWidthScale=120, base
   };
 
   // Build the cylindrical mesh by connecting the rings
-  for(let i=0; i<points.length-1; i++){
-    const ring0 = rings[i];
-    const ring1 = rings[i+1];
+  for(let i=0, next; i<points.length-1; i=next){
+    next = i + 1;
+    while (!rings[next]) next++;
+    // The two coincident centre samples delimit consecutive optical segments.
+    if (rings[i].face && points[i].distanceToSquared(points[next]) < 1e-20) continue;
+    const { vertices: ring0, xAxis: x0, yAxis: y0 } = rings[i];
+    const { vertices: ring1, xAxis: x1, yAxis: y1 } = rings[next];
     const amp0 = amps[i];
-    const amp1 = amps[i+1];
+    const amp1 = amps[next];
     if (amp0 === 0 && amp1 === 0) continue;
 
+    // A new incidence plane may rotate the transverse basis. Match the
+    // closest angular indices so a basis flip cannot pinch the beam shut.
+    let shift = 0;
+    if (rings[i].face || rings[next].face) {
+      const d = dirs[i];
+      const dot = (a,b) => a.dot(b) - a.dot(d) * b.dot(d);
+      const angle = Math.atan2(dot(x0,y1) - dot(y0,x1), dot(x0,x1) + dot(y0,y1));
+      shift = radialSegments + Math.round(angle * radialSegments / (2 * Math.PI));
+    }
     for(let j=0; j<radialSegments; j++){
       // Get the 4 vertices that form the quad face on the cylinder's side
       const p0 = ring0[j];
       const p1 = ring0[(j + 1) % radialSegments]; // Wrap around for the last segment
-      const p2 = ring1[j];
-      const p3 = ring1[(j + 1) % radialSegments];
+      const p2 = ring1[(j + shift) % radialSegments];
+      const p3 = ring1[(j + 1 + shift) % radialSegments];
 
       // Create two triangles for the quad face, ensuring correct winding order
       // so the normals point outwards.

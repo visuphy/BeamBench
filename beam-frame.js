@@ -33,6 +33,46 @@ export function buildTransverseBasis(dir, preferredUp = WORLD_UP){
   return { k, u, v };
 }
 
+// Map a unit circle to the beam's 1/e² ellipse, then project its two
+// generating vectors along the beam onto the requested section plane.
+export function beamSectionAxes(width, dir, normal) {
+  const { u, v } = buildTransverseBasis(dir, width.up);
+  let xAxis, yAxis;
+  if (typeof width === 'number') {
+    xAxis = v.multiplyScalar(width);
+    yAxis = u.multiplyScalar(width);
+  } else {
+    // Positive square root of the transverse width matrix.
+    const { xx, xy, yy } = width;
+    const root = Math.sqrt(Math.max(0, xx * yy - xy * xy));
+    const factor = 1 / (Math.sqrt(xx + yy + 2 * root) || 1);
+    xAxis = v.clone().multiplyScalar((xx + root) * factor).addScaledVector(u, xy * factor);
+    yAxis = u.clone().multiplyScalar((yy + root) * factor).addScaledVector(v, xy * factor);
+  }
+  if (normal) {
+    const cosine = dir.dot(normal);
+    xAxis.addScaledVector(dir, -xAxis.dot(normal) / cosine);
+    yAxis.addScaledVector(dir, -yAxis.dot(normal) / cosine);
+  }
+  return { xAxis, yAxis };
+}
+
+// Starting on the tangent plane, move the beam edge along the incident
+// direction to the spherical cap. The near root vanishes at the central hit.
+// Both the 3D ribbon and the caustic section use this same surface cut.
+export function curveFaceOffset(face, offset) {
+  if (!face?.sphereRadius) return offset;
+  const { dir, normal, sphereRadius } = face;
+  const axial = sphereRadius * dir.dot(normal);
+  const b = axial + dir.dot(offset);
+  const c = offset.lengthSq();
+  const disc = b * b - c;
+  // An exaggerated display width can miss the sphere entirely. Continue
+  // the tangent plane there instead of wrapping onto the opposite cap.
+  if (disc <= 0 || b * axial <= 0) return offset;
+  return offset.addScaledVector(dir, -c / (b + Math.sign(b) * Math.sqrt(disc)));
+}
+
 // Project a transverse 1/e² radius ellipse onto a plane with orthonormal
 // axes ex and ey. The determinant gives the squared product of the radii.
 export function projectBeamEllipse(width, direction, normal, ex, ey) {

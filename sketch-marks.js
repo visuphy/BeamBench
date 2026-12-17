@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { sketchTextLineHeight, svgNode } from './sketch-diagram.js?v=1.1.0';
+import { causticPaths, sketchTextLineHeight, svgNode } from './sketch-diagram.js?v=1.1.0';
 
 export function markFontSize(mark = {}) {
   return mark.fontSize ?? (mark.centered ? 17 : 22);
@@ -32,7 +32,7 @@ function addStroke(group, d, color, width) {
 }
 
 // `fontScale` is the sketch-wide text size multiplier applied on top of each mark's own size.
-export function markGroup(mark, pageAngle, fontScale = 1) {
+export function markGroup(mark, pageAngle, fontScale = 1, beamScale = 0, showArrows = true) {
   const { kind, color } = mark;
   const group = kind === 'optic' ? mark.graphic.cloneNode(true) : svgNode('g');
   group.setAttribute('data-sketch-mark', mark.id);
@@ -44,12 +44,30 @@ export function markGroup(mark, pageAngle, fontScale = 1) {
     hit.setAttribute('stroke', 'transparent');
     hit.setAttribute('stroke-width', 12);
     hit.setAttribute('data-sketch-guide', '');
-    group.append(hit, mark.graphic.cloneNode(true));
-    if (mark.arrows) group.append(mark.arrows.cloneNode(true));
+    group.append(hit);
+    if (beamScale && mark.caustics.length) {
+      const { area, edges } = causticPaths(mark.caustics, beamScale);
+      const color = mark.graphic.getAttribute('stroke');
+      group.append(
+        svgNode('path', { d: area, fill: color, 'fill-opacity': 0.2, 'data-beam-envelope': '' }),
+        svgNode('path', { d: edges, fill: 'none', stroke: color, 'stroke-width': 1.1,
+          'stroke-linejoin': 'round', 'stroke-opacity': 0.9, 'data-beam-caustic': '' })
+      );
+      if (showArrows) {
+        const axis = mark.graphic.cloneNode(true);
+        axis.setAttribute('stroke-width', 0.9);
+        axis.setAttribute('stroke-opacity', 0.55);
+        group.append(axis);
+      }
+    } else {
+      group.append(mark.graphic.cloneNode(true));
+    }
+    if (showArrows && mark.arrows) group.append(mark.arrows.cloneNode(true));
     return group;
   }
   if (kind === 'scale') {
     const graphic = mark.graphic.cloneNode(true);
+    if (beamScale && beamScale !== 1) graphic.querySelector('text').textContent += ` · Beam width ×${beamScale}`;
     graphic.setAttribute('font-size', Number(graphic.getAttribute('font-size') || 15) * fontScale);
     group.append(graphic);
     return group;

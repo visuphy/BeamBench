@@ -1711,6 +1711,11 @@ function renderSurfaceHits(faces, fresnel) {
         ...(fresnel ? [h('td', '', { text: pct(face.Rs) }), h('td', '', { text: pct(face.Rp) })] : [])
     ]));
     section.addNode(h('table', 'bb-hits', {}, [h('thead', '', {}, head), h('tbody', '', {}, rows)]));
+    const radii = faces.flatMap((f, i) => Number.isFinite(f.radiusMm)
+        ? [`#${i + 1} (${f.radiusMm > 0 ? '+' : ''}${Number(f.radiusMm.toPrecision(5))} mm)`] : []);
+    if (radii.length) {
+        section.addNote(`Local radius · ${radii.join(' · ')}. Positive when the centre of curvature is ahead of the incoming beam.`, 'muted');
+    }
     const tir = faces.filter(face => face.tir && Number.isFinite(face.phase_deg));
     if (tir.length) {
         section.addNote(`Total internal reflection shifts p against s by ${tir.map(face => `${face.phase_deg.toFixed(2)}°`).join(', ')} (face ${tir.map(face => faces.indexOf(face) + 1).join(', ')}).`, 'muted');
@@ -1907,6 +1912,13 @@ function renderElementInspector(selObj) {
         ui.cs_thickness_mm = e.props.thickness * scaleY() * 1e3;
         live(elFolder.add(ui, "cs_thickness_mm", 0.1, 100, 0.1).name("Thickness (mm)"),
             v => { e.props.thickness = Math.max(0.1, Number(v)) * 1e-3 / scaleY(); refreshShape(); });
+        ui.cs_curved = e.props.curvedFaces !== false;
+        elFolder.add(ui, "cs_curved").name("Curved faces").onChange(v => {
+            e.props.curvedFaces = !!v;
+            refreshShape();
+            refreshAfterRecompute();
+            State.pushHistory();
+        }).title('Fit arcs to smooth parts of the outline. Their local curvature focuses or spreads the beam in one direction. Switch off to keep every face flat.');
         elFolder.addButtons([{ label: 'Edit shape…', icon: 'customShape', title: 'Redraw or adjust the outline', onClick: () => editCustomShape(e) }]);
     }
 

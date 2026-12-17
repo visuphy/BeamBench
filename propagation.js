@@ -7,11 +7,13 @@
 import * as THREE from 'three';
 import { AstigmaticBeam, Complex, abcd, refractQ, jNorm, parseJonesComponent } from './optics.js?v=1.1.0';
 import { buildRibbon } from './ribbon.js?v=1.1.0';
+import { sectionEnvelope } from './caustic-envelope.js?v=1.1.0';
 import { buildTransverseBasis, projectBeamEllipse } from './beam-frame.js?v=1.1.0';
 import { createDetectorProfile, addDetectorHit } from './detector-profile.js?v=1.1.0';
 import * as pol from './polarization.js?v=1.1.0';
 import { shapeIndex } from './dispersion.js?v=1.1.0';
 import { pointInPolygon } from './shape-geometry.js?v=1.1.0';
+import { curvedPrism, cylinderAtHit, insideOutline } from './curved-outline.js?v=1.1.0';
 import { DEFAULT_INTENSITY_THRESHOLD_PERCENT, sampleRayDisk, spectralSampleCount } from './ray-sampling.js?v=1.1.0';
 
 const POL_SPACING = 0.005;
@@ -142,10 +144,7 @@ function reflectAcrossElementNormal(dirv, el){
 }
 function _hitWorldNormal(hit, el){
   if (hit && hit.face && hit.object) {
-    // Thick lenses have smooth vertex normals. Facet normals give a spurious
-    // angle of incidence even for a beam through the centre of a spherical lens.
-    const n = el.type === 'thickLens' && hit.normal ? hit.normal : hit.face.normal;
-    return n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld));
+    return hit.face.normal.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld));
   }
   // Fallback: element's +z normal in world space
   return _elementWorldNormal(el);
@@ -255,8 +254,35 @@ function reflectBeamProfile(input, output, normal, focalLengths = null){
   if (focalLengths) output.q = abcd(output.q, 1, 0, -1 / focalLengths[0], 1);
 }
 
-function collectCaustic(path, wavelengthNm){
-  const { launch, hits, route } = path.caustic;
+// Apply the surface power after the plane-interface transform. The
+// projection of the cylinder axis has zero power. Its perpendicular
+// maps to the curved direction on the interface with stretch sin(a)/cos(t),
+// where a is the angle between the outgoing ray and the cylinder axis.
+function focusCylinder(path, surface, normal, n1, n2, reflected) {
+  if (!surface || path.beamModel === 'rays' || (!reflected && n1 === n2)) return;
+  const { axis, cosI, radius } = surface;
+  const cosOut = Math.abs(path.dir.dot(normal));
+  if (cosOut < 1e-10) return;
+  const up = axis.clone().addScaledVector(path.dir, -axis.dot(path.dir));
+  const stretchSq = up.lengthSq() / (cosOut * cosOut);
+  const power = (reflected ? -2 * cosI : cosOut - n1 / n2 * cosI) * stretchSq / radius;
+  up.normalize();
+  const focused = beamInFrame(path, up).focus(power, 0);
+  if (path.q instanceof AstigmaticBeam) {
+    // Keep an existing measurement frame. A rolled cylinder must not swap
+    // the two plotted radii at the interface by changing the axis labels.
+    const basis = buildTransverseBasis(path.dir, path.beamUp);
+    const across = new THREE.Vector3().crossVectors(up, path.dir);
+    path.q = focused.rotate(across.dot(basis.v), -across.dot(basis.u));
+    return;
+  }
+  path.q = focused;
+  path.beamUp = up;
+  path.astigmaticAxes = ['T', 'S'];
+}
+
+function collectCaustic(path, wavelengthNm, faces){
+  const { launch, hits, route, launchWaists } = path.caustic;
   const hitsAt = new Map(hits.map(hit => [hit.index, hit]));
   const samples = [];
   let distance = 0;
@@ -280,7 +306,8 @@ function collectCaustic(path, wavelengthNm){
       event: inputHit ? 'Incident' : outputHit ? 'Outgoing' : ''
     });
   }
-  return { launch, wavelengthNm, route, samples, axes: path.astigmaticAxes ?? ['T', 'S'] };
+  const envelope = sectionEnvelope(path, samples, faces);
+  return { launch, wavelengthNm, route, launchWaists, samples, envelope, axes: path.astigmaticAxes ?? ['T', 'S'] };
 }
 
 function _cloneBasisUp(path){
@@ -365,7 +392,7 @@ const _abs2 = c => c.re * c.re + c.im * c.im;
 const _phaseDeg = c => THREE.MathUtils.radToDeg(Math.atan2(c.im, c.re));
 
 /**
- * Splits a beam at a flat dielectric face into reflected and transmitted parts.
+ * Splits a beam at the local tangent plane into reflected and transmitted parts.
  * mode 'fresnel' uses the Fresnel equations for the beam's own polarization; mode 'ratio' reflects a fixed
  * power fraction R (mirror-like, as BeamBench's mirrors) and transmits the rest unchanged.
  * Total internal reflection always reflects everything.
@@ -450,10 +477,13 @@ export function recompute(context) {
   };
   const registerPrism = (el, mesh) => {
     const inverse = mesh.matrixWorld.clone().invert();
+    const outline = el.type === 'customShape' && el.outline;
+    meshes.push(outline ? curvedPrism(el, inverse) : mesh);
     if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
     const bounds = mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld);
     registerVolume(el, [mesh], bounds, origin => {
       const p = origin.clone().applyMatrix4(inverse);
+      if (outline) return Math.abs(p.y) <= el.props.thickness / 4 && insideOutline(outline, 2 * p.z, 2 * p.x);
       if (!mesh.geometry.boundingBox.containsPoint(p)) return false;
       // The extruded outline is stored at half scale in the local z,x plane.
       return mesh.userData.isSubstrate || pointInPolygon([2 * p.z, 2 * p.x], el.props.points);
@@ -470,22 +500,22 @@ export function recompute(context) {
       const back = e._surfaceMeshes.find(mesh => mesh.userData.surfaceKind === "back");
       if (front && back) {
         const bounds = front.geometry.boundingBox.clone().union(back.geometry.boundingBox).applyMatrix4(front.matrixWorld);
+        const inverse = e.type === 'thickLens' ? front.matrixWorld.clone().invert() : null;
         const axis = _elementWorldNormal(e);
         registerVolume(e, [front, back], bounds, origin => {
+          if (inverse) return e.containsLocalPoint(origin.clone().applyMatrix4(inverse));
           if (!bounds.containsPoint(origin)) return false;
           volumeRay.set(origin, axis);
           const [hit] = volumeRay.intersectObjects([front, back], false);
           return hit?.object === back;
         });
       }
+    } else if (e.type === 'customShape') {
+      registerPrism(e, e.mesh);
     } else {
       meshes.push(e.mesh);
-      if (e.type === 'customShape') registerPrism(e, e.mesh);
     }
-    if (e._substrateMesh) {
-      meshes.push(e._substrateMesh);
-      registerPrism(e, e._substrateMesh);
-    }
+    if (e._substrateMesh) registerPrism(e, e._substrateMesh);
   }
 
   // For nested solids, an enclosing world bounding box is at least as large
@@ -504,6 +534,17 @@ export function recompute(context) {
 
   const completedPaths = [];
   const queue = [];
+  // Incident and outgoing samples have separate positions, even at the same
+  // centreline hit. Share their physical face across split and unsplit paths.
+  const beamFaces = new WeakMap();
+  function markFace(path, normal, sphereRadius = 0) {
+    if (path.beamModel === 'rays') return;
+    const cosine = Math.abs(path.dir.dot(normal));
+    if (cosine < 1e-8 || (!sphereRadius && cosine > 1 - 1e-12)) return;
+    const face = { normal, point: path.pos, dir: path.dir, width: path.widths.at(-1), sphereRadius };
+    beamFaces.set(path.pts.at(-1), face);
+    return face;
+  }
 
   const freeSpace = (q, L) => q instanceof AstigmaticBeam ? q.advance(L) : q.add(L);
 
@@ -608,6 +649,49 @@ export function recompute(context) {
   // Refraction scales q by n2/n1 at a plane face. Use the local wavelength
   // for radii so the beam stays continuous, keeping the vacuum wavelength for dispersion.
   const gaussianWidthScale = p => (getPathLambda(p) / p.nMedium) * p.M2 / Math.PI;
+  // Use the Gaussian leaving this particular face, before the next optic
+  // changes it. The Inspector also measures z from the waist to the face.
+  const causticWaists = p => {
+    const scale = gaussianWidthScale(p);
+    const axes = p.q instanceof AstigmaticBeam ? p.q.waists()
+      : [{ offset: p.q.re, waistSq: p.q.im, rayleigh: p.q.im }];
+    return axes.map(({ offset, waistSq, rayleigh }, i) => {
+      const waistUm = Math.sqrt(waistSq * scale) * 1e6;
+      const rayleighMm = rayleigh * 1e3;
+      return {
+        axis: axes.length === 2 ? (p.astigmaticAxes ?? ['T', 'S'])[i] : null,
+        offsetMm: offset * 1e3, waistUm, rayleighMm,
+        divergenceMrad: waistUm / rayleighMm
+      };
+    });
+  };
+  // The sketch looks down the world Y axis. Resolve the beam in this
+  // frame before finding the horizontal waist, including rolled ellipses.
+  function sketchCaustic(path, length, hit) {
+    const { dir } = path;
+    const { u, v } = buildTransverseBasis(dir);
+    const { offset, rayleigh, waistSq } = beamInFrame(path, u).waists()[0];
+    const w0 = Math.sqrt(waistSq * gaussianWidthScale(path));
+    const startFace = path.sketchFace;
+    let endFace;
+    if (hit && Math.hypot(dir.x, dir.z) > 1e-6) {
+      // Share the two extremes of the projected footprint across a
+      // reflection, refraction or split, including the oblique cut.
+      const normal = _hitWorldNormal(hit, hit.object.userData.element);
+      if (Math.abs(dir.dot(normal)) > 1e-6) {
+        const along = new THREE.Vector3(dir.x, 0, dir.z).normalize();
+        const spot = projectBeamEllipse(path.widths.at(-1), dir, normal, v, along);
+        const radius = Math.sqrt(spot.xx);
+        if (radius > 0) {
+          const edge = v.multiplyScalar(radius).addScaledVector(along, spot.xy / radius);
+          endFace = { x: hit.point.z, y: hit.point.x, dx: edge.z, dy: edge.x };
+        }
+      }
+    }
+    path.sketchFace = endFace;
+    return { length, offset, rayleigh, w0, startFace, endFace };
+  }
+
   const widthFor = (p, qOverride = null) => {
     if (p?.beamModel === "rays") {
       return Math.max(1e-9, Number(p.rayRadius_m) || 1e-6);
@@ -620,6 +704,19 @@ export function recompute(context) {
     }
     return Math.sqrt(scale / (Math.abs(q.inv().im) || 1e-18));
   };
+  function appendOutputSample(p, footprint = null, width = widthFor(p)) {
+    const point = p.pos.clone();
+    p.pts.push(point);
+    if (footprint) beamFaces.set(point, footprint);
+    p.dirs.push(p.dir.clone());
+    p.widths.push(width);
+    p.amps.push(jNorm(p.J) / p.Jnorm);
+    if (p.caustic) {
+      // Sibling branches share the incident hit. Give each its own output.
+      const { hits } = p.caustic;
+      hits[hits.length - 1] = { ...hits.at(-1), waists: causticWaists(p) };
+    }
+  }
   const computeBeamMetrics = (p, outputPoint = p.pos) => {
     const aRel = jNorm(p.J) / p.Jnorm;
     const Irel = aRel * aRel;
@@ -861,6 +958,7 @@ export function recompute(context) {
         astigmaticAxes: astigmatic ? ['H', 'V'] : undefined,
       };
       seed.widths.push(widthFor(seed));
+      if (seed.caustic) seed.caustic.launchWaists = causticWaists(seed);
       return seed;
     };
 
@@ -926,6 +1024,7 @@ export function recompute(context) {
       media: path.media, nMedium: path.nMedium,
       faceLogs: path.faceLogs && new Map(path.faceLogs),
       substrateInput: path.substrateInput,
+      sketchFace: path.sketchFace,
       beamUp: path.beamUp,
       basisUp: _cloneBasisUp(path),
       waistTrail: path.waistTrail,
@@ -933,19 +1032,20 @@ export function recompute(context) {
       astigmaticAxes: path.astigmaticAxes,
       pendingWaists: (path.pendingWaists ?? []).map(req => ({ ...req })),
       caustic: parent && {
-        parent, launch: parent.launch, hits: parent.hits.slice(),
+        parent, launch: parent.launch, launchWaists: parent.launchWaists, hits: parent.hits.slice(),
         route: routeStep ? [...parent.route, routeStep] : parent.route
       }
     };
   };
 
   /**
-   * Sends a beam through a flat dielectric face computed by dielectricFace(): one outgoing part continues on
+   * Sends a beam through a dielectric face computed by dielectricFace(): one outgoing part continues on
    * this path (returns true); two parts split into branches (returns false).
    * Record each candidate so an internal reflection cannot hide an exit.
    */
   const passDielectricFace = (path, hit, face, normal, nextMedia, n2, record) => {
     const n1 = path.nMedium;
+    const footprint = (n1 !== n2 || face.cylinder) && markFace(path, normal);
     const configure = (target, part, kind) => {
       if (kind === 'reflected') {
         reflectBeamProfile(path, target, normal);
@@ -954,13 +1054,11 @@ export function recompute(context) {
       } else {
         transmitBeam(target, face.kt.clone(), normal, nextMedia, n2);
       }
+      focusCylinder(target, face.cylinder, normal, n1, n2, kind === 'reflected');
       target.J = part.J;
       target.basisUp = part.basisUp;
       target.lastHit = hit.object;
-      target.pts.push(target.pos.clone());
-      target.dirs.push(target.dir.clone());
-      target.widths.push(widthFor(target));
-      target.amps.push(jNorm(target.J) / target.Jnorm);
+      appendOutputSample(target, footprint);
     };
     const parts = [['transmitted', face.transmitted], ['reflected', face.reflected]]
       .filter(([, part]) => part && jNorm(part.J) > 0)
@@ -983,6 +1081,10 @@ export function recompute(context) {
   const enqueueBranch = branch => {
     if (branch.interactions >= maxInteractions || !canTrace(branch.amps.at(-1))) return;
     if (!branchesLeft) { branchLimitReached = true; return; }
+    const panel = branch.lastHit?.userData?.element;
+    if (panel?._substrateMesh && branch.lastHit === panel.mesh) {
+      markFace(branch, _elementWorldNormal(panel));
+    }
     branchesLeft--;
     queue.push(branch);
   };
@@ -997,13 +1099,7 @@ export function recompute(context) {
 
       const aHere = jNorm(path.J) / path.Jnorm;
       // Sample each waist explicitly when it falls inside the free-space segment.
-      const sampleSegment = (L)=>{
-        if (sketchSegments && aHere > 0 && L > 0) {
-          sketchSegments.push({
-            from: path.pos.clone(), to: path.pos.clone().addScaledVector(path.dir, L),
-            color: wavelengthNmToHex(getPathLambda(path) * 1e9), rays: path.beamModel === 'rays'
-          });
-        }
+      const sampleSegment = (L, hit = null)=>{
         // Uniformly sample polarization markers based on distance
         if (params.showPolarization && aHere > 0) {
             path.polSampleCountdown -= L;
@@ -1056,6 +1152,14 @@ export function recompute(context) {
             path.amps.push(aHere);
           }
         }
+        if (sketchSegments && aHere > 0 && L > 0) {
+          const rays = path.beamModel === 'rays';
+          sketchSegments.push({
+            from: path.pos.clone(), to: path.pos.clone().addScaledVector(path.dir, L),
+            color: wavelengthNmToHex(getPathLambda(path) * 1e9), rays,
+            caustic: rays ? null : sketchCaustic(path, L, hit)
+          });
+        }
       };
 
 
@@ -1088,7 +1192,7 @@ export function recompute(context) {
 
       // propagate to plane
       advancePendingWaists(path, L);
-      sampleSegment(L);
+      sampleSegment(L, hit);
       path.traveled += L;
       path.pos = hit.point.clone();
       if (path.beamModel !== "rays") {
@@ -1103,7 +1207,8 @@ export function recompute(context) {
           point: hit.point,
           label: el.props.label,
           type: el.type,
-          surface: hit.object.userData.surfaceKind
+          surface: hit.object.userData.surfaceKind ?? (el.type === 'customShape' || hit.object.userData.isSubstrate
+            ? (nextMedium === el ? 'entry' : 'exit') : undefined)
         });
       }
 
@@ -1114,6 +1219,7 @@ export function recompute(context) {
       const sinTheta = new THREE.Vector3().crossVectors(path.dir, nWorld_hit).length();
       const aoi_deg_hit = THREE.MathUtils.radToDeg(Math.atan2(sinTheta, cosTheta));
       const incomingDir_hit = path.dir.clone();
+      if (el._substrateMesh && hit.object === el.mesh) markFace(path, nWorld_hit);
       const recordComponent = (beam, details = {}, gratingInfo) => {
         const extra = { aoi_deg: aoi_deg_hit, incomingDir: incomingDir_hit, ...details };
         const towardSlab = !!el._substrateMesh && beam.dir.dot(nWorld_hit) > 0;
@@ -1162,6 +1268,7 @@ export function recompute(context) {
           J: path.J, dir: path.dir, basisUp: _cloneBasisUp(path), normal, n1, n2,
           mode: el.props.surface === 'fresnel' ? 'fresnel' : 'ratio', ratio: Number(el.props.reflectance) || 0
         });
+        face.cylinder = cylinderAtHit(hit, normal, path.dir);
 
         // Each split inherits its own surface history. Older readings must
         // stay unchanged if a weaker reflection crosses another face.
@@ -1170,7 +1277,8 @@ export function recompute(context) {
           const previous = path.faceLogs.get(shape.id) ?? [];
           if (previous.length >= 12) return previous;
           const faces = [...previous, { aoi_deg: face.aoi_deg, R: face.R, T: face.T, Rs: face.Rs, Rp: face.Rp,
-            tir: face.tir, phase_deg: face.phase_deg, entering }];
+            tir: face.tir, phase_deg: face.phase_deg, entering,
+            radiusMm: face.cylinder ? face.cylinder.radius * 1e3 : null }];
           path.faceLogs.set(shape.id, faces);
           return faces;
         };
@@ -1202,10 +1310,7 @@ export function recompute(context) {
         if (!canTrace(jNorm(path.J) / path.Jnorm)) break;
 
         path.lastHit = hit.object;
-        path.pts.push(path.pos.clone());
-        path.dirs.push(path.dir.clone());
-        path.widths.push(widthFor(path));
-        path.amps.push(jNorm(path.J) / path.Jnorm);
+        appendOutputSample(path);
         continue;
       }
 
@@ -1225,11 +1330,7 @@ export function recompute(context) {
           const T = 1 - R;
           transmitted.J = [ path.J[0].mul(Math.sqrt(T)), path.J[1].mul(Math.sqrt(T)) ];
         }
-        transmitted.pts.push(transmitted.pos.clone());
-        transmitted.dirs.push(transmitted.dir.clone());
-        transmitted.widths.push(widthFor(transmitted));
-        transmitted.amps.push( jNorm(transmitted.J) / transmitted.Jnorm );
-        transmitted.pos.add(transmitted.dir.clone().multiplyScalar(1e-6));
+        appendOutputSample(transmitted);
 
         const reflected = cloneBranch(path, 'Reflected');
         reflected.dir = reflectAcrossElementNormal(path.dir, el);
@@ -1248,11 +1349,7 @@ export function recompute(context) {
           reflected.J = reflectedPol.J;
           reflected.basisUp = reflectedPol.basisUp;
         }
-        reflected.pts.push(reflected.pos.clone());
-        reflected.dirs.push(reflected.dir.clone());
-        reflected.widths.push(widthFor(reflected));
-        reflected.amps.push( jNorm(reflected.J) / reflected.Jnorm );
-        reflected.pos.add(reflected.dir.clone().multiplyScalar(1e-6));
+        appendOutputSample(reflected);
 
         if (jNorm(transmitted.J) > 0) recordComponent(transmitted);
         if (jNorm(reflected.J) > 0) recordComponent(reflected);
@@ -1332,11 +1429,7 @@ export function recompute(context) {
     path.J[0].mul(Math.sqrt(T)),
     path.J[1].mul(Math.sqrt(T))
   ];
-  transmitted.pts.push(transmitted.pos.clone());
-  transmitted.dirs.push(transmitted.dir.clone());
-    transmitted.widths.push(widthFor(transmitted));
-    transmitted.amps.push( jNorm(transmitted.J) / transmitted.Jnorm );
-    if (!isCurvedMirror) transmitted.pos.add(transmitted.dir.clone().multiplyScalar(1e-6));
+    appendOutputSample(transmitted);
     enqueueBranch(transmitted);
   }
 
@@ -1365,11 +1458,7 @@ export function recompute(context) {
     const reflectedPol = _reflectJonesWithBasis(path.J, path.dir, reflected.dir, reflectNormal, Math.sqrt(refl), _cloneBasisUp(path));
     reflected.J = reflectedPol.J;
     reflected.basisUp = reflectedPol.basisUp;
-    reflected.pts.push(reflected.pos.clone());
-    reflected.dirs.push(reflected.dir.clone());
-    reflected.widths.push(widthFor(reflected));
-    reflected.amps.push( jNorm(reflected.J) / reflected.Jnorm );
-    reflected.pos.add(reflected.dir.clone().multiplyScalar(1e-6));
+    appendOutputSample(reflected);
     enqueueBranch(reflected);
   }
 
@@ -1394,22 +1483,26 @@ export function recompute(context) {
         const lensPlusZ = new THREE.Vector3(0, 0, 1).applyQuaternion(qW).normalize();
         const dirSign = (path.dir.dot(lensPlusZ) >= 0) ? 1 : -1;
 
+        const normal = _hitWorldNormal(hit, el);
+        // The analytic face normal points away from the sphere centre on
+        // either cap. Keep the incident footprint before changing the beam.
+        const front = surfaceKind === 'front';
+        const flat = front ? el.props.flat1 : el.props.flat2;
+        const radius = flat ? 0 : Math.abs(front ? el.props.R1 : el.props.R2);
+        const footprint = nCurr !== n2 && markFace(path, normal, radius);
         const { dir: newDir, tir } = refractAcrossHitNormal(path.dir, hit, nCurr, n2, el);
         if (tir) {
-          reflectBeamProfile(path, path, _hitWorldNormal(hit, el));
+          reflectBeamProfile(path, path, normal);
           path.dir = newDir;
         } else {
-          transmitBeam(path, newDir, _hitWorldNormal(hit, el), nextMedia, n2, el, { surfaceKind, dirSign });
+          transmitBeam(path, newDir, normal, nextMedia, n2, el, { surfaceKind, dirSign });
         }
         path.basisUp = _projectBasisUp(path.dir, _cloneBasisUp(path));
 
         recordComponent(path);
 
         path.lastHit = hit.object;
-        path.pts.push(path.pos.clone());
-        path.dirs.push(path.dir.clone());
-        path.widths.push(widthFor(path));
-        path.amps.push(jNorm(path.J) / path.Jnorm);
+        appendOutputSample(path, footprint);
         continue;
       }
 
@@ -1463,10 +1556,7 @@ export function recompute(context) {
             ];
           }
 
-          branch.pts.push(branch.pos.clone());
-          branch.dirs.push(branch.dir.clone());
-          branch.widths.push(widthFor(branch));
-          branch.amps.push(jNorm(branch.J) / branch.Jnorm);
+          appendOutputSample(branch);
 
           recordComponent(branch, {}, info);
           enqueueBranch(branch);
@@ -1499,10 +1589,7 @@ export function recompute(context) {
         meterLastInfo.set(el.id, reading);
         // continue propagation straight through (no change to q or J)
         path.lastHit = hit.object;
-        path.pts.push(path.pos.clone());
-        path.dirs.push(path.dir.clone());
-        path.widths.push(width);
-        path.amps.push( jNorm(path.J) / path.Jnorm );
+        appendOutputSample(path, null, width);
         continue; // next step
       }
       
@@ -1552,13 +1639,10 @@ export function recompute(context) {
         
         recordComponent(path);
 
-        // Record + tiny step to avoid immediately re-hitting the same plane
+        // The raycaster's near limit already excludes the current plane.
+        // Moving the origin here would shorten the next Gaussian segment.
         path.lastHit = hit.object;
-        path.pts.push(path.pos.clone());
-        path.dirs.push(path.dir.clone());
-        path.widths.push(widthFor(path));
-        path.amps.push(jNorm(path.J) / path.Jnorm);
-        path.pos.add(path.dir.clone().multiplyScalar(1e-6));
+        appendOutputSample(path);
         continue; // skip the generic block
       }
 
@@ -1573,10 +1657,8 @@ export function recompute(context) {
       if (!canTrace(jNorm(path.J) / path.Jnorm)) break;
 
       path.lastHit = null;
-      path.pts.push(path.pos.clone());
-      path.dirs.push(path.dir.clone());
-      path.widths.push(widthFor(path));
-      path.amps.push( jNorm(path.J) / path.Jnorm );
+      appendOutputSample(path);
+      if (el._substrateMesh) markFace(path, nWorld_hit);
     }
 
     finalizePendingWaists(path);
@@ -1594,8 +1676,8 @@ export function recompute(context) {
     const colorHex = wavelengthNmToHex(nm);
     const start = p.drawStart ?? 0;
     const mesh = start
-      ? buildRibbon(p.pts.slice(start), p.dirs.slice(start), p.widths.slice(start), p.amps.slice(start), params.beamWidthScale, colorHex)
-      : buildRibbon(p.pts, p.dirs, p.widths, p.amps, params.beamWidthScale, colorHex);
+      ? buildRibbon(p.pts.slice(start), p.dirs.slice(start), p.widths.slice(start), p.amps.slice(start), params.beamWidthScale, colorHex, 16, beamFaces)
+      : buildRibbon(p.pts, p.dirs, p.widths, p.amps, params.beamWidthScale, colorHex, 16, beamFaces);
     if(mesh){ ribbonMeshes.push(mesh); beamGroup.add(mesh); }
     if(params.showPolarization){
       for (const s of p.polSamples){
@@ -1613,7 +1695,7 @@ export function recompute(context) {
     const continued = new Set(completedPaths.map(path => path.caustic?.parent));
     return completedPaths
       .filter(path => path.caustic && !continued.has(path.caustic))
-      .map(path => collectCaustic(path, getPathLambda(path) * 1e9))
+      .map(path => collectCaustic(path, getPathLambda(path) * 1e9, beamFaces))
       .filter(trace => trace.samples.length > 1);
   }
 }

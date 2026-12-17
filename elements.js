@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 import { Complex, Rtheta, MWaveplate, MPol, jNorm, abcd, refractQ } from './optics.js?v=1.1.0';
 import { buildTransverseBasis } from './beam-frame.js?v=1.1.0';
+import { curvedOutline } from './curved-outline.js?v=1.1.0';
 import { renderLabel, LABEL_ACCENTS } from './label-sprite.js?v=1.1.0';
 import { SELLMEIER_MATERIALS, CUSTOM_SELLMEIER, DEFAULT_CUSTOM_SELLMEIER } from './dispersion.js?v=1.1.0';
 
@@ -153,6 +154,12 @@ function _geometryZRange(geom){
   return { min: zMin, max: zMax };
 }
 
+// Rationalised sag keeps a shallow face accurate even for very large radii.
+function _surfaceSag(r2, R) {
+  if (!Number.isFinite(R)) return 0;
+  return Math.sign(R) * r2 / (Math.abs(R) + Math.sqrt(Math.max(0, R * R - r2)));
+}
+
 function _surfaceSagAndNormal(x, y, R){
   if (!Number.isFinite(R) || Math.abs(R) < 1e-9) {
     return { x, y, z: 0, nx: 0, ny: 0, nz: 1 };
@@ -171,7 +178,7 @@ function _surfaceSagAndNormal(x, y, R){
   }
 
   const sgn = (R >= 0 ? 1 : -1);
-  const z = sgn * (Ra - Math.sqrt(Math.max(0, Ra * Ra - r2)));
+  const z = _surfaceSag(r2, R);
   const cx = 0;
   const cy = 0;
   const cz = sgn * Ra;
@@ -287,38 +294,86 @@ function _buildSideWallFromMatchedSurfaces(frontGeom, backGeom){
 }
 
 
-function _raycastMirrorFront(raycaster, intersections){
-  const radius = Math.abs(this.userData.element.props.R);
-  const { min, max } = this.geometry.boundingBox;
-  const inverse = new THREE.Matrix4().copy(this.matrixWorld).invert();
-  const ray = raycaster.ray.clone().applyMatrix4(inverse);
-  const { origin, direction } = ray;
-  const z = origin.z - max.z;
+// Solve a*t² + 2*b*t + c = 0 without subtracting nearly equal numbers
+// at the near intersection. A tangent touches the surface without crossing.
+function _crossings(a, b, c) {
+  const disc = b * b - a * c;
+  if (!(a > 0 && disc > 0)) return [];
+  const root = Math.sqrt(disc);
+  const q = -b - (b < 0 ? -root : root);
+  const t0 = q / a, t1 = c / q;
+  return t0 < t1 ? [t0, t1] : [t1, t0];
+}
 
-  // In cap coordinates the front is the upper hemisphere, with its vertex at max.z.
-  const halfB = origin.x * direction.x + origin.y * direction.y + (z + radius) * direction.z;
-  const c = origin.x * origin.x + origin.y * origin.y + z * (z + 2 * radius);
-  const discriminant = halfB * halfB - c;
-  if (!Number.isFinite(discriminant) || discriminant < 0) return;
+// Work in the surface's local frame, where the design dimensions are in
+// metres. Keep the ray parameter in world metres for the near/far limits.
+function _surfaceRaycast(intersect) {
+  return function (raycaster, intersections) {
+    const inverse = this.matrixWorld.clone().invert();
+    const origin = raycaster.ray.origin.clone().applyMatrix4(inverse);
+    const direction = raycaster.ray.direction.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(inverse));
+    const emit = (distance, normal) => {
+      if (!(distance >= raycaster.near && distance <= raycaster.far)) return;
+      const point = raycaster.ray.at(distance, new THREE.Vector3());
+      intersections.push({ distance, point, object: this, face: { normal } });
+    };
+    intersect(origin, direction, emit);
+  };
+}
 
-  // Use the product of the roots to keep the near intersection accurate at large radii.
-  const root = Math.sqrt(discriminant);
-  const t0 = -halfB - (halfB < 0 ? -root : root);
-  const t1 = t0 === 0 ? 0 : c / t0;
-  for (const t of [Math.min(t0, t1), Math.max(t0, t1)]) {
-    if (t < 0) continue;
-    const point = ray.at(t, new THREE.Vector3());
-    const normalZ = point.z - max.z + radius;
-    if (normalZ < 0 || point.x < min.x || point.x > max.x || point.y < min.y || point.y > max.y) continue;
+// A signed radius places the sphere centre at vertex + R. Only the cap
+// containing the vertex belongs to the optic, even on reverse traversal.
+function _opticalFaceRaycast(vertex, R, inAperture) {
+  return _surfaceRaycast((p, d, emit) => {
+    const z = p.z - vertex;
+    if (!Number.isFinite(R)) {
+      if (!d.z) return;
+      const t = -z / d.z;
+      if (inAperture(p.x + t * d.x, p.y + t * d.y)) emit(t, new THREE.Vector3(0, 0, 1));
+      return;
+    }
+    const b = p.x * d.x + p.y * d.y + (z - R) * d.z;
+    const c = p.x * p.x + p.y * p.y + z * (z - 2 * R);
+    for (const t of _crossings(d.lengthSq(), b, c)) {
+      if (t < 0) continue;
+      const nz = z + t * d.z - R;
+      if (nz * R > 0) continue;
+      const x = p.x + t * d.x, y = p.y + t * d.y;
+      if (inAperture(x, y)) emit(t, new THREE.Vector3(x, y, nz).normalize());
+    }
+  });
+}
 
-    const normal = new THREE.Vector3(point.x, point.y, normalZ).normalize();
-    point.applyMatrix4(this.matrixWorld);
-    const distance = raycaster.ray.origin.distanceTo(point);
-    if (distance < raycaster.near || distance > raycaster.far) continue;
-
-    intersections.push({ distance, point, object: this, face: { normal } });
-    return;
-  }
+// The absorbing edge is the rectangular aperture clipped by the smaller
+// sphere. Only the part between the two optical faces belongs to the lens.
+function _lensSideRaycast(halfW, halfH, radius, betweenFaces) {
+  const radiusSq = radius * radius;
+  return _surfaceRaycast((p, d, emit) => {
+    for (const sign of [-1, 1]) {
+      if (d.x) {
+        const t = (sign * halfW - p.x) / d.x;
+        const y = p.y + t * d.y, r2 = halfW * halfW + y * y;
+        if (Math.abs(y) <= halfH && r2 <= radiusSq && betweenFaces(r2, p.z + t * d.z)) {
+          emit(t, new THREE.Vector3(sign, 0, 0));
+        }
+      }
+      if (d.y) {
+        const t = (sign * halfH - p.y) / d.y;
+        const x = p.x + t * d.x, r2 = x * x + halfH * halfH;
+        if (Math.abs(x) <= halfW && r2 <= radiusSq && betweenFaces(r2, p.z + t * d.z)) {
+          emit(t, new THREE.Vector3(0, sign, 0));
+        }
+      }
+    }
+    if (radiusSq >= halfW * halfW + halfH * halfH) return;
+    const a = d.x * d.x + d.y * d.y, b = p.x * d.x + p.y * d.y;
+    for (const t of _crossings(a, b, p.x * p.x + p.y * p.y - radiusSq)) {
+      const x = p.x + t * d.x, y = p.y + t * d.y;
+      if (Math.abs(x) <= halfW && Math.abs(y) <= halfH && betweenFaces(radiusSq, p.z + t * d.z)) {
+        emit(t, new THREE.Vector3(x, y, 0).normalize());
+      }
+    }
+  });
 }
 
 export function refreshMirrorVisual(el) {
@@ -575,7 +630,11 @@ export function refreshMirrorVisual(el) {
     cap.userData.isVisualOnly = true;
     cap.userData.element = el;
     cap.userData.surfaceKind = 'front';
-    if (Math.abs(el.props.R) >= 1e-9) cap.raycast = _raycastMirrorFront;
+    if (Math.abs(el.props.R) >= 1e-9) {
+        const { min, max } = capGeom.boundingBox;
+        cap.raycast = _opticalFaceRaycast(max.z, -Math.abs(el.props.R),
+            (x, y) => x >= min.x && x <= max.x && y >= min.y && y <= max.y);
+    }
     cap.scale.set(invScaleX, invScaleY, invScaleZ);
     group.add(cap);
 
@@ -646,6 +705,8 @@ export function refreshThickLensVisual(el) {
         .filter(r => Number.isFinite(r) && Math.abs(r) >= 1e-9)
         .map(r => Math.abs(r));
     const apertureRadius = finiteRadii.length ? Math.min(...finiteRadii) : Number.POSITIVE_INFINITY;
+    const inAperture = (x, y) => Math.abs(x) <= worldW / 2 && Math.abs(y) <= worldH / 2 &&
+        x * x + y * y <= apertureRadius * apertureRadius;
 
     const baseGeom = Number.isFinite(apertureRadius)
         ? _buildSphericalPatchGeometry(worldW, worldH, apertureRadius, 128)
@@ -670,9 +731,12 @@ export function refreshThickLensVisual(el) {
 
     _shiftGeometryZ(backGeom, thickness);
 
+    const betweenFaces = (r2, z) => z >= _surfaceSag(r2, R1) && z <= thickness + _surfaceSag(r2, R2);
+    el.containsLocalPoint = ({ x, y, z }) => inAperture(x, y) && betweenFaces(x * x + y * y, z);
     const sideGeom = _buildSideWallFromMatchedSurfaces(frontGeom, backGeom);
     if (sideGeom) {
         const side = new THREE.Mesh(sideGeom, matThickLensSide);
+        side.raycast = _lensSideRaycast(worldW / 2, worldH / 2, apertureRadius, betweenFaces);
         side.userData.isVisualOnly = true;
         side.userData.element = el;
         side.userData.surfaceKind = 'side';
@@ -684,6 +748,7 @@ export function refreshThickLensVisual(el) {
     frontGeom.computeBoundingBox();
     frontGeom.computeBoundingSphere();
     const front = new THREE.Mesh(frontGeom, matLens);
+    front.raycast = _opticalFaceRaycast(0, R1, inAperture);
     front.userData.isVisualOnly = true;
     front.userData.element = el;
     front.userData.surfaceKind = 'front';
@@ -694,6 +759,7 @@ export function refreshThickLensVisual(el) {
     backGeom.computeBoundingBox();
     backGeom.computeBoundingSphere();
     const back = new THREE.Mesh(backGeom, matLens);
+    back.raycast = _opticalFaceRaycast(thickness, R2, inAperture);
     back.userData.isVisualOnly = true;
     back.userData.element = el;
     back.userData.surfaceKind = 'back';
@@ -1117,6 +1183,8 @@ function customOutline(points) {
 export function refreshCustomShapeVisual(el) {
   const p = el.props;
   p.points = customOutline(p.points);
+  p.curvedFaces = p.curvedFaces !== false;
+  el.outline = p.curvedFaces ? curvedOutline(p.points) : null;
   p.thickness = Math.max(1e-4, Number(p.thickness) || 0.005);
   p.n = Number(p.n) >= 1 ? Number(p.n) : 1.5;
   // Older shapes had a material: a mirror becomes R = 100 %, glass (and the retired absorber) R = 0 %.
@@ -1135,7 +1203,8 @@ export function refreshCustomShapeVisual(el) {
   p.dispersionSource = typeof p.dispersionSource === 'string' ? p.dispersionSource : '';
 
   const half = p.thickness / 2;
-  const shape = new THREE.Shape(p.points.map(([along, across]) => new THREE.Vector2(across / 2, along / 2)));
+  const points = el.outline?.renderPoints ?? p.points;
+  const shape = new THREE.Shape(points.map(([along, across]) => new THREE.Vector2(across / 2, along / 2)));
   const geometry = new THREE.ExtrudeGeometry(shape, { depth: half, bevelEnabled: false, curveSegments: 1 });
   geometry.rotateX(Math.PI / 2);          // shape (x, y) → local (x, ·, z); extrusion runs down local y
   geometry.translate(0, half / 2, 0);     // centred on the beam plane
@@ -1180,12 +1249,12 @@ function placeCustomShapeLabel(el) {
   if (label) label.position.y = Math.max(0.0025, el.props.thickness / 4 + 0.0012);
 }
 
-export function makeCustomShape({ points, thickness = 0.005, n = 1.5, surface = 'ratio', reflectance, material, label,
+export function makeCustomShape({ points, thickness = 0.005, n = 1.5, surface = 'ratio', curvedFaces, reflectance, material, label,
   dispersion, sellmeierMaterial, sellmeierCustom, dispersionTable, dispersionSource } = {}) {
   const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial());
   const el = {
     id: ELEMENT_ID++, type: 'customShape', mesh,
-    props: { points: customOutline(points), thickness, n, surface, reflectance, material, label,
+    props: { points: customOutline(points), thickness, n, surface, curvedFaces, reflectance, material, label,
       dispersion, sellmeierMaterial, sellmeierCustom, dispersionTable, dispersionSource },
     abcd(q){ return q; }, jones(j){ return j; }
   };

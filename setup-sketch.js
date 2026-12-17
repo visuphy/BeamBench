@@ -20,6 +20,9 @@ const hint = byId('sketch-hint');
 const copyButton = byId('sketch-copy');
 const rebuildButton = byId('sketch-rebuild');
 const arrowsOption = byId('sketch-show-arrows');
+const causticsOption = byId('sketch-show-caustics');
+const beamScaleControl = byId('sketch-beam-scale-control');
+const beamScaleInput = byId('sketch-beam-scale');
 const anglesOption = byId('sketch-show-angles');
 const fontSmaller = byId('sketch-font-smaller');
 const fontLarger = byId('sketch-font-larger');
@@ -78,7 +81,11 @@ function pageTransform(turns) {
 
 let signature;
 let snapshot = null;
-let state = { marks: [], turns: 0, showScale: true, showCredit: true, showArrows: true, showAngles: true, fontScale: 1 };
+let state = {
+  marks: [], turns: 0, showScale: true, showCredit: true, showArrows: true, showAngles: true,
+  showCaustics: false, beamScale: 1, fontScale: 1
+};
+const hasCaustics = () => state.marks.some(mark => mark.caustics?.length);
 let scaleTemplate = null;
 // Rapid repeats of one action (nudges, text size steps) collapse into a single undo step.
 let coalesce = { kind: '', time: 0 };
@@ -208,11 +215,11 @@ function render() {
   for (const layer of [beams, optics, scaleBars, annotations, draftLayer]) layer.replaceChildren();
   nodes.clear();
   const layers = { beam: beams, optic: optics, scale: scaleBars };
+  const beamScale = state.showCaustics && hasCaustics() ? state.beamScale : 0;
   for (const mark of state.marks) {
     if (mark.kind === 'scale' && !state.showScale) continue;
     if (mark.angleLabel && state.showAngles === false) continue;
-    const group = markGroup(mark, pageAngle(), fontScale());
-    if (mark.kind === 'beam' && !state.showArrows) group.querySelector('[data-beam-arrows]')?.remove();
+    const group = markGroup(mark, pageAngle(), fontScale(), beamScale, state.showArrows);
     if (mark.kind === 'optic' && state.showAngles === false) group.querySelectorAll('[data-angle-arc]').forEach(arc => arc.remove());
     (layers[mark.kind] ?? annotations).append(group);
     nodes.set(mark.id, group);
@@ -221,7 +228,7 @@ function render() {
   for (const id of selected) {
     if (!nodes.has(id)) selected.delete(id);
   }
-  fitLabels();
+  fitLabels(beamScale);
   fitSheet();
   applyCamera();
   refreshControls();
@@ -261,7 +268,7 @@ function boundsOf(group, padding, frame = null) {
     top: Math.min(...corners.map(p => p.y)), bottom: Math.max(...corners.map(p => p.y)) };
 }
 
-function fitLabels() {
+function fitLabels(beamScale) {
   fittedLabels.clear();
   labelLeaders.replaceChildren();
   labelLeaders.removeAttribute('visibility');
@@ -273,8 +280,23 @@ function fitLabels() {
     if (!group || (mark.kind === 'scale' && mark.pinned)) continue;
     if (mark.kind === 'beam') {
       const matrix = markMatrix(group);
-      for (const [x1, y1, x2, y2] of mark.segments) {
-        beamSegments.push([pointIn(matrix, { x: x1, y: y1 }), pointIn(matrix, { x: x2, y: y2 })]);
+      if (beamScale && mark.caustics.length) {
+        for (const { line: [x, y, x2, y2], waist, z0, z1 } of mark.caustics) {
+          const dx = x2 - x, dy = y2 - y;
+          const across = Math.hypot(matrix.c * dx - matrix.a * dy, matrix.d * dx - matrix.b * dy) / Math.hypot(dx, dy);
+          const radius = t => beamScale * across * waist * Math.hypot(1, z0 + (z1 - z0) * t);
+          const at = t => pointIn(matrix, { x: x + t * dx, y: y + t * dy });
+          // Use local widths so a broad end doesn't push labels away from a narrow waist.
+          const steps = Math.min(24, Math.max(1, Math.ceil(Math.max(radius(0), radius(1)) / 6)));
+          for (let i = 0; i < steps; i++) {
+            const a = i / steps, b = (i + 1) / steps;
+            beamSegments.push([at(a), at(b), Math.max(radius(a), radius(b))]);
+          }
+        }
+      } else {
+        for (const [x1, y1, x2, y2] of mark.segments) {
+          beamSegments.push([pointIn(matrix, { x: x1, y: y1 }), pointIn(matrix, { x: x2, y: y2 })]);
+        }
       }
     } else {
       records.push({ mark, box: boundsOf(group, 2) });
@@ -454,7 +476,11 @@ function refreshControls() {
   fontReset.textContent = `${Math.round(fontScale() * 100)}%`;
   fontSmaller.disabled = fontScale() <= FONT_SCALE.min + 1e-9;
   fontLarger.disabled = fontScale() >= FONT_SCALE.max - 1e-9;
-  arrowsOption.disabled = !state.marks.some(mark => mark.arrows);
+  causticsOption.disabled = !hasCaustics();
+  causticsOption.checked = state.showCaustics && !causticsOption.disabled;
+  arrowsOption.disabled = !causticsOption.checked && !state.marks.some(mark => mark.arrows);
+  beamScaleControl.hidden = !causticsOption.checked;
+  if (beamScaleInput.valueAsNumber !== state.beamScale) beamScaleInput.value = state.beamScale;
   anglesOption.checked = state.showAngles !== false;
   anglesOption.closest('label').hidden = !state.marks.some(mark => mark.angleLabel);
   rebuildButton.disabled = !snapshot;
@@ -553,6 +579,17 @@ function setFontScale(value) {
 
 function stepFontScale(direction) {
   setFontScale(direction > 0 ? fontScale() * FONT_SCALE.step : fontScale() / FONT_SCALE.step);
+}
+
+function updateBeamScale(event) {
+  const value = beamScaleInput.valueAsNumber;
+  const beamScale = clamp(value, Number(beamScaleInput.min), Number(beamScaleInput.max));
+  // Allow incomplete decimals while typing. Apply the limits on commit.
+  if (event.type === 'input' && value !== beamScale) return;
+  if (Number.isFinite(beamScale) && beamScale !== state.beamScale) {
+    commitCoalesced({ ...state, beamScale }, 'beam-scale');
+  }
+  if (event.type === 'change') beamScaleInput.value = state.beamScale;
 }
 
 function toggleBold() {
@@ -987,6 +1024,10 @@ scaleOption.addEventListener('change', () => {
 creditOption.addEventListener('change', () => commit({ ...state, showCredit: creditOption.checked }));
 boldButton.addEventListener('click', toggleBold);
 arrowsOption.addEventListener('change', () => commit({ ...state, showArrows: arrowsOption.checked }));
+causticsOption.addEventListener('change', () => commit({ ...state, showCaustics: causticsOption.checked }));
+beamScaleInput.addEventListener('input', updateBeamScale);
+beamScaleInput.addEventListener('change', updateBeamScale);
+beamScaleInput.addEventListener('keydown', event => { if (event.key === 'Enter') beamScaleInput.blur(); });
 anglesOption.addEventListener('change', () => commit({ ...state, showAngles: anglesOption.checked }));
 byId('sketch-svg').addEventListener('click', () => download(sketchBlob(), 'beam-bench-setup.svg'));
 pngButton.addEventListener('click', savePng);
