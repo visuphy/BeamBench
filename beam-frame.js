@@ -5,6 +5,10 @@
 
 import * as THREE from 'three';
 
+// Both views draw the Gaussian tails down to about 0.6% of peak intensity.
+// The physical 1/e² radius and the display magnification stay independent.
+export const GAUSSIAN_EXTENT = 1.6;
+
 const BASIS_EPS = 1e-12;
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const WORLD_X = new THREE.Vector3(1, 0, 0);

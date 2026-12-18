@@ -134,7 +134,8 @@ export function sectionEnvelope(path, samples, faces) {
       const a = path.dirs[i], b = path.dirs[i + 1];
       if (a.distanceToSquared(b) < 1e-18) continue;
       const face = faces.get(path.pts[i]);
-      if (face && face === faces.get(path.pts[i + 1]) && a.dot(face.normal) * b.dot(face.normal) > 0) {
+      // Grating orders share a 3D footprint but start separate caustic axes.
+      if (face && !face.diffractive && face === faces.get(path.pts[i + 1]) && a.dot(face.normal) * b.dot(face.normal) > 0) {
         joins.set(i, face);
         continue;
       }

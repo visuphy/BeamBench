@@ -4,6 +4,7 @@
  */
 
 import { causticPaths, sketchTextLineHeight, svgNode } from './sketch-diagram.js?v=1.1.0';
+import { GAUSSIAN_EXTENT } from './beam-frame.js?v=1.1.0';
 
 export function markFontSize(mark = {}) {
   return mark.fontSize ?? (mark.centered ? 17 : 22);
@@ -31,6 +32,46 @@ function addStroke(group, d, color, width) {
   group.append(svgNode('path', { ...stroke, stroke: color, 'stroke-width': width }));
 }
 
+// Sample equal intensity increments of exp(-2r²), outside in. Account
+// for the color already laid down by the wider paths underneath.
+const contourCount = 48;
+const tail = Math.exp(-2 * GAUSSIAN_EXTENT ** 2);
+const step = (1 - tail) / (contourCount - 0.5);
+const contours = Array.from({ length: contourCount }, (_, i) => {
+  const level = tail + i * step;
+  const target = 0.9 * (level + step / 2);
+  const previous = i ? target - 0.9 * step : 0;
+  return { radius: Math.sqrt(-0.5 * Math.log(level)), opacity: (target - previous) / (1 - previous) };
+});
+
+// Nested vector contours follow each waist and meet on the same oblique
+// cuts. Reuse the paths when only annotations or mark transforms change.
+const envelopeCache = new WeakMap();
+function gaussianEnvelope(mark, scale) {
+  const cached = envelopeCache.get(mark.caustics);
+  if (cached?.scale === scale) return cached.envelope.cloneNode(true);
+  const envelope = svgNode('g', { fill: mark.beamColor, 'data-beam-envelope': '', style: 'mix-blend-mode:screen' });
+  for (const { radius, opacity } of contours) {
+    const { area } = causticPaths(mark.caustics, scale * radius);
+    envelope.append(svgNode('path', { d: area, 'fill-opacity': opacity.toFixed(5) }));
+  }
+  envelopeCache.set(mark.caustics, { scale, envelope });
+  return envelope.cloneNode(true);
+}
+
+// Keep arrows above the mixed wavelengths so a second color cannot wash
+// out the direction of the first one on a shared path.
+export function causticDirections(mark, pageAngle) {
+  const group = svgNode('g', { 'pointer-events': 'none' });
+  setMarkTransform(group, mark, pageAngle);
+  const ink = '#192943';
+  group.append(svgNode('path', { d: mark.graphic.getAttribute('d'), fill: 'none',
+    stroke: ink, 'stroke-width': 0.9, 'stroke-opacity': 0.38, 'data-beam-axis': '' }));
+  const d = mark.causticArrows;
+  if (d) group.append(svgNode('path', { d, fill: ink, 'data-beam-arrows': '' }));
+  return group;
+}
+
 // `fontScale` is the sketch-wide text size multiplier applied on top of each mark's own size.
 export function markGroup(mark, pageAngle, fontScale = 1, beamScale = 0, showArrows = true) {
   const { kind, color } = mark;
@@ -38,7 +79,10 @@ export function markGroup(mark, pageAngle, fontScale = 1, beamScale = 0, showArr
   group.setAttribute('data-sketch-mark', mark.id);
   setMarkTransform(group, mark, pageAngle);
 
-  if (kind === 'optic') return group;
+  if (kind === 'optic') {
+    if (beamScale && mark.transmissive) group.setAttribute('fill-opacity', 0.35);
+    return group;
+  }
   if (kind === 'beam') {
     const hit = mark.graphic.cloneNode(true);
     hit.setAttribute('stroke', 'transparent');
@@ -46,23 +90,11 @@ export function markGroup(mark, pageAngle, fontScale = 1, beamScale = 0, showArr
     hit.setAttribute('data-sketch-guide', '');
     group.append(hit);
     if (beamScale && mark.caustics.length) {
-      const { area, edges } = causticPaths(mark.caustics, beamScale);
-      const color = mark.graphic.getAttribute('stroke');
-      group.append(
-        svgNode('path', { d: area, fill: color, 'fill-opacity': 0.2, 'data-beam-envelope': '' }),
-        svgNode('path', { d: edges, fill: 'none', stroke: color, 'stroke-width': 1.1,
-          'stroke-linejoin': 'round', 'stroke-opacity': 0.9, 'data-beam-caustic': '' })
-      );
-      if (showArrows) {
-        const axis = mark.graphic.cloneNode(true);
-        axis.setAttribute('stroke-width', 0.9);
-        axis.setAttribute('stroke-opacity', 0.55);
-        group.append(axis);
-      }
+      group.append(gaussianEnvelope(mark, beamScale));
     } else {
       group.append(mark.graphic.cloneNode(true));
+      if (showArrows && mark.arrows) group.append(mark.arrows.cloneNode(true));
     }
-    if (showArrows && mark.arrows) group.append(mark.arrows.cloneNode(true));
     return group;
   }
   if (kind === 'scale') {

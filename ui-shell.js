@@ -227,7 +227,7 @@ function showLibraryTab(name) {
 /* ---------------------------------------------------------------------------------------------
  * Panels
  * ------------------------------------------------------------------------------------------- */
-function setLibraryMode(mode, persist = true) {
+export function setLibraryMode(mode, persist = true) {
     root.dataset.library = mode;
     const button = $('library-collapse');
     const label = mode === 'rail' ? 'Expand library' : 'Collapse library';
@@ -369,6 +369,7 @@ export function toast(message, { tone = 'info', duration = 2800 } = {}) {
         node.addEventListener('animationend', () => node.remove(), { once: true });
         setTimeout(() => node.remove(), 400);
     }, duration);
+    return node;
 }
 
 /* ---------------------------------------------------------------------------------------------

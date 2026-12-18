@@ -4,7 +4,8 @@
  */
 
 import { buildDiagram, captureDiagram, sketchSize, svgNode } from './sketch-diagram.js?v=1.1.0';
-import { addHitArea, markFontSize, markGroup, markRotation, markScales, setMarkTransform } from './sketch-marks.js?v=1.1.0';
+import { GAUSSIAN_EXTENT } from './beam-frame.js?v=1.1.0';
+import { addHitArea, causticDirections, markFontSize, markGroup, markRotation, markScales, setMarkTransform } from './sketch-marks.js?v=1.1.0';
 import { layoutLabels } from './sketch-label-layout.js?v=1.1.0';
 import { icon } from './ui-icons.js?v=1.1.0';
 
@@ -46,6 +47,9 @@ const toolButtons = [...dialog.querySelectorAll('[data-sketch-tool]')];
 
 const paper = svgNode('rect', { fill: '#ffffff' });
 const scene = svgNode('g');
+// Mix the wavelength colors together before placing them on white paper.
+// Keep a little contrast even where the full spectrum adds up to white.
+const envelopes = svgNode('g', { id: 'beam-envelopes', style: 'isolation:isolate;filter:brightness(0.82)' });
 const beams = svgNode('g', { id: 'optical-beams' });
 const labelLeaders = svgNode('g', { id: 'label-leaders', fill: 'none', stroke: '#748398', 'stroke-width': 1.2,
   'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'pointer-events': 'none' });
@@ -58,7 +62,7 @@ const credit = svgNode('text', { 'text-anchor': 'end', 'font-size': 14, fill: '#
 const isTextField = node => node instanceof Element && node.matches('textarea, input:not([type="checkbox"])');
 const guides = svgNode('g', { 'data-sketch-guide': '' });
 const draftLayer = svgNode('g', { 'data-sketch-guide': '', 'pointer-events': 'none' });
-scene.append(beams, labelLeaders, optics, scaleBars, annotations, draftLayer);
+scene.append(envelopes, beams, labelLeaders, optics, scaleBars, annotations, draftLayer);
 preview.append(svgNode('title', {}, 'BeamBench optical setup · top view'), paper, scene, footer, guides);
 preview.setAttribute('font-family', 'Arial, Helvetica, sans-serif');
 preview.setAttribute('tabindex', '0');
@@ -123,6 +127,7 @@ let boldToPlace = false;
 let imageRequest = 0;
 const selected = new Set();
 const nodes = new Map();
+const beamAxes = new Map();
 
 export function open(sources, elements, segments) {
   snapshot = captureDiagram(sources, elements, segments);
@@ -212,8 +217,9 @@ function render() {
   sceneToPage = pageTransform(state.turns);
   pageToScene = sceneToPage.inverse();
   scene.setAttribute('transform', sceneToPage.toString());
-  for (const layer of [beams, optics, scaleBars, annotations, draftLayer]) layer.replaceChildren();
+  for (const layer of [envelopes, beams, optics, scaleBars, annotations, draftLayer]) layer.replaceChildren();
   nodes.clear();
+  beamAxes.clear();
   const layers = { beam: beams, optic: optics, scale: scaleBars };
   const beamScale = state.showCaustics && hasCaustics() ? state.beamScale : 0;
   for (const mark of state.marks) {
@@ -221,7 +227,16 @@ function render() {
     if (mark.angleLabel && state.showAngles === false) continue;
     const group = markGroup(mark, pageAngle(), fontScale(), beamScale, state.showArrows);
     if (mark.kind === 'optic' && state.showAngles === false) group.querySelectorAll('[data-angle-arc]').forEach(arc => arc.remove());
-    (layers[mark.kind] ?? annotations).append(group);
+    if (beamScale && mark.caustics?.length) {
+      envelopes.append(group);
+      if (state.showArrows) {
+        const axes = causticDirections(mark, pageAngle());
+        beams.append(axes);
+        beamAxes.set(mark.id, axes);
+      }
+    } else {
+      (layers[mark.kind] ?? annotations).append(group);
+    }
     nodes.set(mark.id, group);
     if (mark.kind === 'text' || mark.kind === 'optic') addHitArea(group);
   }
@@ -284,7 +299,7 @@ function fitLabels(beamScale) {
         for (const { line: [x, y, x2, y2], waist, z0, z1 } of mark.caustics) {
           const dx = x2 - x, dy = y2 - y;
           const across = Math.hypot(matrix.c * dx - matrix.a * dy, matrix.d * dx - matrix.b * dy) / Math.hypot(dx, dy);
-          const radius = t => beamScale * across * waist * Math.hypot(1, z0 + (z1 - z0) * t);
+          const radius = t => GAUSSIAN_EXTENT * beamScale * across * waist * Math.hypot(1, z0 + (z1 - z0) * t);
           const at = t => pointIn(matrix, { x: x + t * dx, y: y + t * dy });
           // Use local widths so a broad end doesn't push labels away from a narrow waist.
           const steps = Math.min(24, Math.max(1, Math.ceil(Math.max(radius(0), radius(1)) / 6)));
@@ -774,6 +789,7 @@ function transformAt(point, event) {
   if (gesture.changed) labelLeaders.setAttribute('visibility', 'hidden');
   for (const [id, mark] of gesture.updates) {
     setMarkTransform(nodes.get(id), mark, pageAngle());
+    if (beamAxes.has(id)) setMarkTransform(beamAxes.get(id), mark, pageAngle());
   }
   refreshSelection();
   if (mode === 'rotate') refreshAngleControl(oneSelected());

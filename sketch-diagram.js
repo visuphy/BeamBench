@@ -188,8 +188,8 @@ function clippedCaustic(profile, frame, { line, start, end }) {
   };
 }
 
-// Draw a filled 1/e² envelope with open side strokes. Closing the strokes
-// would draw a crossbar through the beam at every optical surface.
+// One contour of the Gaussian profile. At factor 1 this is the physical
+// 1/e² envelope. Keep shared cuts in the fill and out of the side edges.
 export function causticPaths(profiles, factor) {
   const areas = [], edges = [];
   for (const { line, waist, z0, z1, first, last } of profiles) {
@@ -291,12 +291,17 @@ function placeBeamArrows(groups) {
   }
 }
 
-function directionArrows(arrows) {
+function directionArrows(arrows, occupied) {
   let d = '';
   for (const arrow of arrows) {
     if (arrow.hidden) continue;
     const { ux, uy, offset = 0 } = arrow;
     const mx = arrow.mx + ux * offset, my = arrow.my + uy * offset;
+    // A fan of nearby wavelengths can otherwise look like a solid bar.
+    if (occupied) {
+      if (occupied.some(([x, y]) => Math.hypot(x - mx, y - my) < 14)) continue;
+      occupied.push([mx, my]);
+    }
     const tip = [mx + ux * 5, my + uy * 5], back = [mx - ux * 5, my - uy * 5];
     d += `M ${round(tip[0])} ${round(tip[1])} L ${round(back[0] - uy * 4.6)} ${round(back[1] + ux * 4.6)} `
       + `L ${round(back[0] + ux * 1.6)} ${round(back[1] + uy * 1.6)} L ${round(back[0] + uy * 4.6)} ${round(back[1] - ux * 4.6)} Z `;
@@ -321,6 +326,7 @@ function beamMarks(beams, frame, box) {
     }
   }
   placeBeamArrows(groups);
+  const occupied = [];
   return [...groups.values()].map(({ segments, profiles, color, rays, arrows: positions }, index) => {
     // Darken the viewport's wavelength colors for legibility on white paper.
     const rgb = `rgb(${[16, 8, 0].map(shift => Math.round(((color >> shift) & 255) * 0.65)).join(',')})`;
@@ -332,7 +338,10 @@ function beamMarks(beams, frame, box) {
     });
     const arrowPath = directionArrows(positions);
     const arrows = arrowPath ? svgNode('path', { d: arrowPath, fill: rgb, stroke: 'none', 'data-beam-arrows': '' }) : null;
-    return { id: `beam-${index}`, kind: 'beam', x: 0, y: 0, graphic, arrows, segments: lines, caustics: [...profiles.values()] };
+    const causticArrows = profiles.size ? directionArrows(positions, occupied) : '';
+    const beamColor = '#' + color.toString(16).padStart(6, '0');
+    return { id: `beam-${index}`, kind: 'beam', x: 0, y: 0, graphic, beamColor, arrows, causticArrows,
+      segments: lines, caustics: [...profiles.values()] };
   });
 }
 
@@ -523,6 +532,8 @@ export function buildDiagram({ items, beams }) {
   const marks = beamMarks(beams, frame, beamBox(projected, frame.scale));
   marks.push(...projected.map((item, index) => ({
     id: `optic-${index}`, kind: 'optic', x: round(item.x), y: round(item.y), angle: round(item.angle),
+    transmissive: ['lens', 'beamSplitter', 'waveplate', 'polarizer', 'faraday'].includes(item.type)
+      || (item.type === 'grating' && !item.reflective),
     graphic: componentSymbol(item, frame.scale)
   })));
   if (items.length) marks.push({ id: 'scale-bar', kind: 'scale', pinned: true, x: 30, y: height - 40, graphic: scaleBar(frame) });

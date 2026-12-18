@@ -544,11 +544,15 @@ export function recompute(context) {
   // Incident and outgoing samples have separate positions, even at the same
   // centreline hit. Share their physical face across split and unsplit paths.
   const beamFaces = new WeakMap();
-  function markFace(path, normal, sphereRadius = 0) {
-    if (path.beamModel === 'rays') return;
+  function markFace(path, normal, { sphereRadius = 0, reflective = false, diffractive = false, opaque = false } = {}) {
+    // At a split even a normally incident beam can turn back or fan out.
+    // Its branches must all start at the incoming spot on the optic.
+    const turns = reflective || diffractive;
+    if (!turns && path.beamModel === 'rays') return;
     const cosine = Math.abs(path.dir.dot(normal));
-    if (cosine < 1e-8 || (!sphereRadius && cosine > 1 - 1e-12)) return;
-    const face = { normal, point: path.pos, dir: path.dir, width: path.widths.at(-1), sphereRadius };
+    if (cosine < 1e-8 || (!turns && !sphereRadius && cosine > 1 - 1e-12)) return;
+    const face = { normal, point: path.pos, dir: path.dir, width: path.widths.at(-1),
+      sphereRadius, reflective, diffractive, opaque };
     beamFaces.set(path.pts.at(-1), face);
     return face;
   }
@@ -1023,6 +1027,7 @@ export function recompute(context) {
       maxLen: path.maxLen, [LAMBDA_KEY]: getPathLambda(path), Jnorm: path.Jnorm, M2: path.M2,
       beamModel: path.beamModel, rayRadius_m: path.rayRadius_m,
       // Only caustic readouts need the complete history. Render the new section of each branch.
+      isBranch: true,
       drawStart: parent ? path.pts.length : 0,
       pts: parent ? path.pts.slice() : [], dirs: parent ? path.dirs.slice() : [],
       widths: parent ? path.widths.slice() : [], amps: parent ? path.amps.slice() : [],
@@ -1051,7 +1056,8 @@ export function recompute(context) {
    * Record each candidate so an internal reflection cannot hide an exit.
    */
   const passDielectricFace = (path, hit, face, nextMedia, record) => {
-    const footprint = (path.nMedium !== face.n2 || face.cylinder) && markFace(path, face.normal);
+    const footprint = (face.reflected || path.nMedium !== face.n2 || face.cylinder) &&
+      markFace(path, face.normal, { reflective: !!face.reflected });
     const configure = (target, kind) => {
       applyDielectric(target, face, nextMedia, { reflected: kind === 'reflected' });
       target.lastHit = hit.object;
@@ -1078,10 +1084,6 @@ export function recompute(context) {
   const enqueueBranch = branch => {
     if (branch.interactions >= maxInteractions || !canTrace(branch.amps.at(-1))) return;
     if (!branchesLeft) { branchLimitReached = true; return; }
-    const panel = branch.lastHit?.userData?.element;
-    if (panel?._substrateMesh && branch.lastHit === panel.mesh) {
-      markFace(branch, _elementWorldNormal(panel));
-    }
     branchesLeft--;
     queue.push(branch);
   };
@@ -1164,6 +1166,7 @@ export function recompute(context) {
         const L = path.maxLen - path.traveled;
         advancePendingWaists(path, L);
         sampleSegment(L);
+        path.freeEnd = true;
         path.traveled += L;
         break;
       }
@@ -1216,7 +1219,6 @@ export function recompute(context) {
       const sinTheta = new THREE.Vector3().crossVectors(path.dir, nWorld_hit).length();
       const aoi_deg_hit = THREE.MathUtils.radToDeg(Math.atan2(sinTheta, cosTheta));
       const incomingDir_hit = path.dir.clone();
-      if (el._substrateMesh && hit.object === el.mesh) markFace(path, nWorld_hit);
       const recordComponent = (beam, details = {}, gratingInfo) => {
         const extra = { aoi_deg: aoi_deg_hit, incomingDir: incomingDir_hit, ...details };
         const towardSlab = !!el._substrateMesh && beam.dir.dot(nWorld_hit) > 0;
@@ -1308,12 +1310,13 @@ export function recompute(context) {
         const R = Math.min(1, Math.max(0, el.props.R ?? 0.5));
         const split = el.props.polarizing && splitPolarization(path,
           new THREE.Vector3(0, 1, 0).applyQuaternion(qW_hit), el.props.polTransmit === 'Vertical');
+        const footprint = markFace(path, nWorld_hit, { reflective: split ? jNorm(split.reflected) > 0 : R > 0 });
 
         const transmitted = cloneBranch(path, 'Transmitted');
         transmitted.lastHit = hit.object;
         if (split) transmitted.basisUp = split.up;
         transmitted.J = split ? split.transmitted : path.J.map(c => c.mul(Math.sqrt(1 - R)));
-        appendOutputSample(transmitted);
+        appendOutputSample(transmitted, footprint);
 
         const reflected = cloneBranch(path, 'Reflected');
         reflected.dir = path.dir.clone().reflect(nWorld_hit).normalize();
@@ -1323,7 +1326,7 @@ export function recompute(context) {
           path.dir, reflected.dir, nWorld_hit, split ? 1 : Math.sqrt(R), transmitted.basisUp);
         reflected.J = reflectedPol.J;
         reflected.basisUp = reflectedPol.basisUp;
-        appendOutputSample(reflected);
+        appendOutputSample(reflected, footprint);
 
         if (jNorm(transmitted.J) > 0) recordComponent(transmitted);
         if (jNorm(reflected.J) > 0) recordComponent(reflected);
@@ -1370,8 +1373,13 @@ export function recompute(context) {
       T = 1;
     }
   }
-  // Flat mirrors keep their original behavior (they use panel normal & refl).
-
+  // Cut all branches at the same spot on the coating. A transverse cut
+  // would poke through the back of an oblique mirror.
+  const normal = isCurvedMirror ? _hitWorldNormal(hit, el) : nWorld_hit;
+  const footprint = markFace(path, normal, {
+    sphereRadius: isCurvedMirror && isFront ? Math.abs(el.props.R) : 0,
+    reflective: refl > 0, opaque: T === 0 && !el.props.dichroic
+  });
   let transmitted, reflected;
   let reflectedFocalLengths = null;
 
@@ -1381,12 +1389,11 @@ export function recompute(context) {
     transmitted.J = path.J.map(c => c.mul(Math.sqrt(T)));
     if (isCurvedMirror) {
       const n2 = mediumIndex(nextMedium, getPathLambda(path) * 1e9);
-      const normal = _hitWorldNormal(hit, el);
       const face = dielectricFace(transmitted, normal, n2);
       applyDielectric(transmitted, face, nextMedia, { surface: el, surfaceKind, exiting: isInsideMirror });
     }
     transmitted.lastHit = hit.object;
-    appendOutputSample(transmitted);
+    appendOutputSample(transmitted, footprint);
     enqueueBranch(transmitted);
   }
 
@@ -1394,28 +1401,22 @@ export function recompute(context) {
   // ===== Reflected branch =====
   if (refl > 0) {
     reflected = cloneBranch(path, T > 0 ? 'Reflected' : undefined);
-    let reflectNormal;
-
     if (isCurvedMirror) {
-      // Reflect around local surface normal
-      reflectNormal = _hitWorldNormal(hit, el);
       reflected.dir = reflectAcrossHitNormal(path.dir, hit, el);
       reflected.nMedium = nCurr; // stay in same medium
     } else {
-      // Flat mirror: keep old planar normal behavior
-      reflectNormal = _elementWorldNormal(el);
       reflected.dir = reflectAcrossElementNormal(path.dir, el);
       reflected.nMedium = path.nMedium;
     }
 
     reflected.lastHit = hit.object;
-    if (isCurvedMirror) reflectedFocalLengths = sphericalMirrorFocalLengths(el.props.R, path.dir, reflectNormal);
-    reflectBeamProfile(path, reflected, reflectNormal, reflectedFocalLengths);
+    if (isCurvedMirror) reflectedFocalLengths = sphericalMirrorFocalLengths(el.props.R, path.dir, normal);
+    reflectBeamProfile(path, reflected, normal, reflectedFocalLengths);
 
-    const reflectedPol = _reflectJonesWithBasis(path.J, path.dir, reflected.dir, reflectNormal, Math.sqrt(refl), _cloneBasisUp(path));
+    const reflectedPol = _reflectJonesWithBasis(path.J, path.dir, reflected.dir, normal, Math.sqrt(refl), _cloneBasisUp(path));
     reflected.J = reflectedPol.J;
     reflected.basisUp = reflectedPol.basisUp;
-    appendOutputSample(reflected);
+    appendOutputSample(reflected, footprint);
     enqueueBranch(reflected);
   }
 
@@ -1446,8 +1447,8 @@ export function recompute(context) {
         const front = surfaceKind === 'front';
         const flat = front ? el.props.flat1 : el.props.flat2;
         const radius = flat ? 0 : Math.abs(front ? el.props.R1 : el.props.R2);
-        const footprint = nCurr !== n2 && markFace(path, normal, radius);
         const face = dielectricFace(path, normal, n2);
+        const footprint = nCurr !== n2 && markFace(path, normal, { sphereRadius: radius, reflective: face.tir });
         applyDielectric(path, face, nextMedia, { surface: el, surfaceKind, dirSign });
 
         recordComponent(path);
@@ -1466,6 +1467,7 @@ export function recompute(context) {
         if (!gratingLastInfo?.has(el.id)) gratingLastInfo?.set(el.id, info);
 
         const isReflective = (el.props.mode === "reflective");
+        const footprint = markFace(path, nWorld_hit, { reflective: isReflective, diffractive: true });
         const gain = 1 / Math.sqrt(orders.length);
         const inputBeam = path.beamModel === 'rays' ? null
           : beamInFrame(path, buildTransverseBasis(path.dir, grooves).u);
@@ -1499,7 +1501,7 @@ export function recompute(context) {
           }
           branch.lastHit = hit.object;
 
-          appendOutputSample(branch);
+          appendOutputSample(branch, footprint);
 
           recordComponent(branch, {}, info);
           enqueueBranch(branch);
@@ -1513,8 +1515,14 @@ export function recompute(context) {
         const lambdaNm = getPathLambda(path) * 1e9;
 
         // Detector power adds incoherently across rays, wavelengths and paths.
-        // The map includes every arrival. Scalar beam properties stay tied to one real beam.
+        // The map and spectrum include every arrival. Scalar beam properties stay tied to one real beam.
         const previous = meterLastInfo.get(el.id);
+        const spectrum = previous?.spectrum ?? new Map();
+        if (metrics.Irel > 0) {
+          // Remove roundoff from nm -> m -> nm, including samples shared by different sources.
+          const nm = Number(lambdaNm.toPrecision(14));
+          spectrum.set(nm, (spectrum.get(nm) ?? 0) + metrics.Irel);
+        }
         const profile = previous?.profile ?? createDetectorProfile(el.mesh);
         const width = widthFor(path);
         addDetectorHit(profile, hit.point, path.dir, width, metrics.Irel, path.beamModel === 'rays');
@@ -1528,6 +1536,7 @@ export function recompute(context) {
         }) : previous;
         reading.Irel = total;
         reading.contributions = count;
+        reading.spectrum = spectrum;
         reading.profile = profile;
         meterLastInfo.set(el.id, reading);
         // continue propagation straight through (no change to q or J)
@@ -1590,6 +1599,7 @@ export function recompute(context) {
 
 
       /* ---------- Other elements ---------- */
+      const footprint = el._substrateMesh && markFace(path, nWorld_hit);
       if (path.beamModel !== "rays") {
         path.q = el.abcd(path.q);
       }
@@ -1599,8 +1609,7 @@ export function recompute(context) {
       if (!canTrace(jNorm(path.J) / path.Jnorm)) break;
 
       path.lastHit = null;
-      appendOutputSample(path);
-      if (el._substrateMesh) markFace(path, nWorld_hit);
+      appendOutputSample(path, footprint);
     }
 
     finalizePendingWaists(path);
@@ -1617,10 +1626,16 @@ export function recompute(context) {
     const nm = getPathLambda(p) * 1e9;
     const colorHex = wavelengthNmToHex(nm);
     const start = p.drawStart ?? 0;
-    const mesh = start
-      ? buildRibbon(p.pts.slice(start), p.dirs.slice(start), p.widths.slice(start), p.amps.slice(start), params.beamWidthScale, colorHex, 16, beamFaces)
-      : buildRibbon(p.pts, p.dirs, p.widths, p.amps, params.beamWidthScale, colorHex, 16, beamFaces);
-    if(mesh){ ribbonMeshes.push(mesh); beamGroup.add(mesh); }
+    const section = values => start ? values.slice(start) : values;
+    const mesh = buildRibbon(section(p.pts), section(p.dirs), section(p.widths), section(p.amps),
+      params.beamWidthScale, colorHex, 16, beamFaces, {
+        capStart: !p.isBranch, capEnd: !!p.freeEnd,
+        blend: params.mixBeamColors, gaussian: p.beamModel !== 'rays'
+      });
+    if (mesh) {
+      ribbonMeshes.push(mesh);
+      beamGroup.add(mesh);
+    }
     if(params.showPolarization){
       for (const s of p.polSamples){
         if (!pol.addMarker(polGroup, s.p, s.dir, s.j, { phase: s.phase, wavelength: s.wavelength, basisUp: s.basisUp })) break;

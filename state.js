@@ -12,6 +12,20 @@ let historyIndex = -1;
 const MAX_HISTORY = 50;
 let isRestoringState = false;
 let fileInput = null;
+// Keep the example guide and camera in undo history, out of saved JSON.
+const VIEW = Symbol('view');
+const SWITCHES = ['showGrid', 'showLabels', 'showPolarization', 'mixBeamColors', 'unlimitedInteractions'];
+const DISPLAY_SCALES = ['beamWidthScale', 'labelFontSize'];
+
+// Use the same keys for files and history, in both directions. Older setups
+// keep the current settings for missing fields except for the defaults below.
+function setupParams(params) {
+    const saved = { intensityThresholdPercent: DEFAULT_INTENSITY_THRESHOLD_PERCENT, mixBeamColors: true, originAxes: 'followGrid' };
+    for (const key of [...SWITCHES, ...DISPLAY_SCALES, 'backdrop', 'originAxes', 'intensityThresholdPercent', 'maxSegments']) {
+        if (params?.[key] !== undefined) saved[key] = params[key];
+    }
+    return saved;
+}
 
 // This context object will be populated by main.js on initialization.
 // It holds all the necessary functions and references to manipulate the scene.
@@ -39,12 +53,7 @@ export function init(context) {
         const reader = new FileReader();
         reader.onload = (e) => {
             try {
-                const state = JSON.parse(e.target.result);
-                const previous = restoreState(state);
-                // Include unsaved edits since the last history entry in the undo target.
-                if (historyIndex < 0) historyIndex = 0;
-                history[historyIndex] = previous;
-                recordHistory();
+                openSetup(JSON.parse(e.target.result));
                 notify('ok', `Loaded ${file.name}`);
             } catch (error) {
                 notify('error', 'Could not load that file. Make sure it is a BeamBench setup (.json).');
@@ -55,6 +64,15 @@ export function init(context) {
         reader.readAsText(file);
         fileInput.value = ''; // Reset input so the same file can be loaded again
     });
+}
+
+/** Opening a file or a built-in example is a single undoable action. */
+export function openSetup(state, view) {
+    const previous = restoreState({ ...state, [VIEW]: view });
+    // Include unsaved edits since the last history entry in the undo target.
+    if (historyIndex < 0) historyIndex = 0;
+    history[historyIndex] = previous;
+    recordHistory();
 }
 
 /** Reports a message through the app's notifier, falling back to alert() for errors. */
@@ -92,13 +110,8 @@ export function isRestoring() {
  */
 function captureState() {
     const state = {
-        params: {
-            beamWidthScale: _context.params.beamWidthScale,
-            intensityThresholdPercent: _context.params.intensityThresholdPercent ?? DEFAULT_INTENSITY_THRESHOLD_PERCENT,
-            showGrid: _context.params.showGrid,
-            showLabels: _context.params.showLabels,
-            labelFontSize: _context.params.labelFontSize
-        },
+        [VIEW]: _context.captureView?.(),
+        params: setupParams(_context.params),
         sources: [],
         elements: [],
         ruler: null
@@ -146,7 +159,20 @@ function prepareState(state) {
     if (threshold !== undefined && (!Number.isFinite(threshold) || threshold < 0)) {
         throw new Error('Invalid intensity threshold');
     }
-    for (const key of ['beamWidthScale', 'labelFontSize']) {
+    const limit = state.params?.maxSegments;
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 200)) {
+        throw new Error('Invalid interaction limit');
+    }
+    const originAxes = state.params?.originAxes;
+    if (originAxes !== undefined && !['show', 'hide', 'followGrid'].includes(originAxes)) {
+        throw new Error('Invalid origin axes mode');
+    }
+    for (const key of SWITCHES) {
+        if (state.params?.[key] !== undefined && typeof state.params[key] !== 'boolean') {
+            throw new Error(`Invalid setting: ${key}`);
+        }
+    }
+    for (const key of DISPLAY_SCALES) {
         if (state.params?.[key] !== undefined && !Number.isFinite(state.params[key])) {
             throw new Error('Invalid display scale');
         }
@@ -189,19 +215,7 @@ function restoreState(state) {
 }
 
 function applyState(state, components) {
-    // Restore global parameters
-    _context.params.intensityThresholdPercent = state.params?.intensityThresholdPercent ?? DEFAULT_INTENSITY_THRESHOLD_PERCENT;
-    _context.intensityThresholdController?.updateDisplay();
-    if (state.params) {
-        for (const key of ['beamWidthScale', 'showGrid', 'showLabels', 'labelFontSize']) {
-            if (Object.hasOwn(state.params, key)) _context.params[key] = state.params[key];
-        }
-        _context.beamWidthScaleController?.updateDisplay();
-        _context.showGridController?.updateDisplay();
-        _context.showLabelsController?.updateDisplay();
-        _context.labelFontSizeController?.updateDisplay();
-    }
-    _context.grid.visible = _context.params.showGrid;
+    Object.assign(_context.params, setupParams(state.params));
 
     // Clear the scene
     _context.tcontrols.detach();
@@ -272,7 +286,8 @@ function applyState(state, components) {
         _context.Ruler.updateRuler();
     }
 
-    _context.refreshLabels();
+    _context.refreshSceneSettings();
+    _context.restoreView?.(state[VIEW]);
     _context.clearSelection();
     _context.doRecompute();
 }

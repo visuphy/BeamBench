@@ -102,7 +102,7 @@ function drawChart(ctx, grid, mode, profile) {
   return width;
 }
 
-export function renderDetectorPlot(inspector, detector, profile) {
+function renderProfile(inspector, detector, profile) {
   const section = inspector.addFolder('Transverse profile');
   section.badge('Peak = 100%');
   const state = preferences.get(detector) ?? { mode: 'Map', full: false };
@@ -171,5 +171,148 @@ export function renderDetectorPlot(inspector, detector, profile) {
     profile = nextProfile;
     grid = null;
     draw();
+  };
+}
+
+// Each line represents the sum of all arrivals at one sampled wavelength.
+// Leave gaps between lines so separate lasers never imply a continuous band.
+const SPEC_H = 190, SPEC_L = 62, SPEC_R = W - 20, BASE = SPEC_H - 42;
+function numberText(value, digits) {
+  const rounded = Number(value.toPrecision(digits));
+  return rounded > 0 && rounded < .0001 ? rounded.toExponential() : String(rounded);
+}
+
+function spectrumColor(nm) {
+  // Use a neutral marker outside the visible band.
+  if (nm < 380 || nm > 780) return '#c6d7f0';
+  const hue = Math.min(275, Math.max(0, (650 - nm) * 1.12));
+  return `hsl(${hue}, 95%, 68%)`;
+}
+
+function drawSpectrum(ctx, samples, peak, selected) {
+  ctx.fillStyle = '#111824';
+  ctx.fillRect(0, 0, W, SPEC_H);
+  ctx.fillStyle = colors[0];
+  ctx.fillRect(SPEC_L, T, SPEC_R - SPEC_L, BASE - T);
+  ctx.textBaseline = 'middle';
+  ctx.font = '12px system-ui, sans-serif';
+  ctx.textAlign = 'right';
+
+  // Use the same relative intensity scale as the detector reading.
+  const maximum = samples[peak].intensity;
+  const target = Math.max(Number.MIN_VALUE, maximum / 4);
+  const unit = 10 ** Math.floor(Math.log10(target));
+  const step = [1, 2, 2.5, 5, 10].map(n => n * unit).find(n => n >= target) ?? maximum;
+  const ticks = Math.ceil(maximum / step - 1e-12);
+  const y = value => BASE - value / step / ticks * (BASE - T - 5);
+  for (let i = 0; i <= ticks; i++) {
+    const row = y(i * step);
+    ctx.strokeStyle = '#243140';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(SPEC_L, row); ctx.lineTo(SPEC_R, row); ctx.stroke();
+    ctx.fillStyle = '#b2bfd0';
+    ctx.fillText(numberText(i * step, 4), SPEC_L - 6, row, 37);
+  }
+  ctx.strokeStyle = '#3b4658';
+  ctx.strokeRect(SPEC_L, T, SPEC_R - SPEC_L, BASE - T);
+  ctx.textAlign = 'center';
+  const first = samples[0], last = samples.at(-1);
+  const tick = (nm, x) => ctx.fillText(numberText(nm, 14), x, BASE + 12, 56);
+  tick(first.nm, first.x);
+  if (samples.length > 2) tick((first.nm + last.nm) / 2, (first.x + last.x) / 2);
+  if (samples.length > 1) tick(last.nm, last.x);
+  ctx.font = '600 12px system-ui, sans-serif';
+  ctx.fillText('Wavelength (nm)', (SPEC_L + SPEC_R) / 2, SPEC_H - 11);
+  ctx.save();
+  ctx.translate(11, (T + BASE) / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillText('Relative intensity', 0, 0);
+  ctx.restore();
+
+  for (const { nm, intensity, x } of samples) {
+    const top = y(intensity);
+    ctx.strokeStyle = ctx.fillStyle = spectrumColor(nm);
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x, BASE); ctx.lineTo(x, top); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x, top, 2.6, 0, Math.PI * 2); ctx.fill();
+  }
+  const point = samples[selected];
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.arc(point.x, y(point.intensity), 4.7, 0, Math.PI * 2); ctx.stroke();
+}
+
+function renderSpectrum(inspector, reading) {
+  const section = inspector.addFolder('Spectrum', { key: 'detector-spectrum' });
+  const canvas = h('canvas', 'spectrum-chart', { width: W * 2, height: SPEC_H * 2,
+    role: 'slider', tabindex: 0, 'aria-label': 'Probe relative intensity by wavelength',
+    'aria-valuemin': 1, title: 'Point at a line or use the arrow keys to inspect its intensity.' });
+  const ctx = canvas.getContext('2d');
+  ctx.scale(2, 2);
+  const readout = h('div', 'profile-readout spectrum-readout');
+  section.addNode(h('div', 'detector-spectrum', {}, [canvas, readout]));
+
+  let samples, peak, selected, total;
+  function show(index) {
+    if (!samples.length || selected === index) return;
+    selected = index;
+    drawSpectrum(ctx, samples, peak, index);
+    const { nm, intensity } = samples[index];
+    const share = numberText(intensity / total * 100, 4);
+    const value = numberText(intensity, 6);
+    readout.replaceChildren(...[index === peak ? 'Peak' : 'Probe', nm + ' nm', 'I = ' + value,
+      share + '% of total'].map(text => h('span', '', { text })));
+    canvas.setAttribute('aria-valuenow', index + 1);
+    canvas.setAttribute('aria-valuetext', `${nm} nm, relative intensity ${value}, ${share}% of total`);
+  }
+  function update(next) {
+    samples = Array.from(next?.spectrum ?? [], ([nm, intensity]) => ({ nm, intensity }));
+    samples.sort((a, b) => a.nm - b.nm);
+    section.show(samples.length > 0);
+    if (!samples.length) return;
+    total = next.Irel;
+    peak = 0;
+    const min = samples[0].nm, span = samples.at(-1).nm - min;
+    for (const [i, sample] of samples.entries()) {
+      sample.x = SPEC_L + 10 + (span ? (sample.nm - min) / span : .5) * (SPEC_R - SPEC_L - 20);
+      if (sample.intensity > samples[peak].intensity) peak = i;
+    }
+    section.badge(samples.length + (samples.length === 1 ? ' wavelength' : ' wavelengths'));
+    canvas.setAttribute('aria-valuemax', samples.length);
+    selected = -1;
+    show(peak);
+  }
+  function probe(event) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width * W;
+    const y = (event.clientY - rect.top) / rect.height * SPEC_H;
+    if (x < SPEC_L || x > SPEC_R || y < T || y > BASE) return show(peak);
+    let nearest = 0;
+    for (let i = 1; i < samples.length; i++) {
+      if (Math.abs(samples[i].x - x) < Math.abs(samples[nearest].x - x)) nearest = i;
+    }
+    show(nearest);
+  }
+  canvas.addEventListener('pointermove', probe);
+  canvas.addEventListener('pointerdown', probe);
+  canvas.addEventListener('pointerleave', event => { if (event.pointerType !== 'touch') show(peak); });
+  canvas.addEventListener('keydown', event => {
+    const index = { ArrowRight: selected + 1, ArrowUp: selected + 1, ArrowLeft: selected - 1,
+      ArrowDown: selected - 1, Home: 0, End: samples.length - 1 }[event.key];
+    if (index === undefined) return;
+    event.preventDefault();
+    event.stopPropagation();
+    show(Math.max(0, Math.min(index, samples.length - 1)));
+  });
+  update(reading);
+  return update;
+}
+
+export function renderDetectorPlot(inspector, detector, reading) {
+  const profile = reading.profile?.spots.length ? renderProfile(inspector, detector, reading.profile) : null;
+  const spectrum = renderSpectrum(inspector, reading);
+  return next => {
+    profile?.(next?.profile);
+    spectrum(next);
   };
 }

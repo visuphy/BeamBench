@@ -34,6 +34,7 @@ const PATHS = {
     fit: '<path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.2"/>',
     topView: '<rect x="4" y="10" width="16" height="10.5" rx="2"/><path d="M8 15.25h8" opacity=".55"/><path d="M12 2.5v5"/><path d="m9.5 5.5 2.5 2.5 2.5-2.5"/>',
     sideView: '<rect x="3" y="7" width="18" height="10" rx="1.6"/><path d="M3 12h18" opacity=".55"/><path d="M12 7v10" opacity=".55"/>',
+    book: '<path d="M12 6Q8 3 2 4.5v14Q8 17 12 20q4-3 10-1.5v-14Q16 3 12 6v14"/>',
     grid: '<rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 9.2h17M3.5 14.8h17M9.2 3.5v17M14.8 3.5v17" opacity=".7"/>',
     label: '<path d="M3.5 12.2V5a1.5 1.5 0 0 1 1.5-1.5h7.2a1.5 1.5 0 0 1 1 .44l7.4 7.4a1.5 1.5 0 0 1 0 2.12l-7.2 7.2a1.5 1.5 0 0 1-2.12 0l-7.4-7.4a1.5 1.5 0 0 1-.44-1.06Z"/><circle cx="8.2" cy="8.2" r="1.4"/>',
     polarization: '<ellipse cx="12" cy="12" rx="9" ry="4.6" transform="rotate(-30 12 12)"/><path d="M12 3v18" opacity=".45"/><path d="M3 12h18" opacity=".45"/>',

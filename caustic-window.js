@@ -195,5 +195,5 @@ export function setupCausticWindow(panel, { onClose, onDocumentChange }) {
   window.addEventListener('pagehide', () => popup?.close());
   fitViewport();
 
-  return { show };
+  return { show, close: closePanel };
 }

@@ -74,6 +74,10 @@ export function getSource(){
   return panel.hidden ? null : source;
 }
 
+export function close(){
+  if (!panel.hidden) causticWindow.close();
+}
+
 export function open(selectedSource){
   if (source !== selectedSource) {
     resetChart();

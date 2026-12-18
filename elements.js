@@ -15,33 +15,81 @@ let ELEMENT_ID = 1;
 
 // Shared materials
 const commonSide = THREE.DoubleSide;
-const matLens    = new THREE.MeshStandardMaterial({ color:0x9bd8ff, metalness:0.1, roughness:0.35, transparent:true, opacity:0.85, side: commonSide });
-const matGlass   = new THREE.MeshStandardMaterial({ color:0xb6ffd9, metalness:0.1, roughness:0.35, transparent:true, opacity:0.85, side: commonSide });
-const matWave    = new THREE.MeshStandardMaterial({ color:0xffd6a6, metalness:0.1, roughness:0.35, transparent:true, opacity:0.85, side: commonSide });
-const matFaraday = new THREE.MeshStandardMaterial({ color:0xe6c9ff, metalness:0.1, roughness:0.35, transparent:true, opacity:0.85, side: commonSide });
-const matMirror  = new THREE.MeshStandardMaterial({ color:0xf0eded, metalness:0.1, roughness:0.15, side: commonSide });
-const matMirrorSide = new THREE.MeshStandardMaterial({ color: 0x707070, metalness: 0.1, roughness: 1.0, side: commonSide, transparent: true });
-const matThickLensSide = new THREE.MeshStandardMaterial({ color: 0x54718a, metalness: 0.08, roughness: 0.65, side: commonSide, transparent: true, opacity: 0.65 });
-const matBS      = new THREE.MeshStandardMaterial({ color: 0xc7d6ff, metalness:0.2, roughness:0.3,  transparent:true, opacity:0.85, side: THREE.DoubleSide });
+// The diagonal hatching also identifies a mirror seen edge-on in top view.
+const matMirrorSide = new THREE.ShaderMaterial({
+  side: commonSide, extensions: { derivatives: true },
+  vertexShader: `
+    varying vec3 localMm;
+    varying vec3 wallNormal;
+    void main() {
+      localMm = position * 1000.0;
+      wallNormal = normalMatrix * normal;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: `
+    varying vec3 localMm;
+    varying vec3 wallNormal;
+    void main() {
+      float s = dot(localMm, vec3(1.0, 1.0, 0.84)) / 0.82;
+      float pixel = fwidth(s);
+      float hatch = 1.0 - smoothstep(0.035, 0.09 + pixel * 0.5, abs(fract(s) - 0.5));
+      hatch *= 1.0 - smoothstep(0.15, 0.55, pixel);
+      float shine = abs(dot(normalize(wallNormal), vec3(0.36, 0.76, 0.54)));
+      vec3 steel = mix(vec3(0.012, 0.024, 0.05), vec3(0.13, 0.21, 0.30), shine * shine);
+      gl_FragColor = vec4(mix(steel, vec3(0.5, 0.74, 0.9), 0.45 * hatch), 1.0);
+      #include <colorspace_fragment>
+    }`
+});
+const mirrorEdge = new THREE.LineBasicMaterial({ color: 0xc4e4ff });
 const matBlock   = new THREE.MeshStandardMaterial({ color:0x444b5a, metalness:0.2, roughness:0.6, side: THREE.DoubleSide });
 const matIris    = new THREE.MeshStandardMaterial({ color:0x778596, metalness:0.35, roughness:0.5 });
-const matGrating = new THREE.MeshStandardMaterial({ color:0xdcc2ff, metalness:0.2, roughness:0.35, transparent:true, opacity:0.9, side: THREE.DoubleSide });
-const matMeter   = new THREE.MeshStandardMaterial({ color:0xfff3a3, metalness:0.15, roughness:0.4, transparent:true, opacity:0.95, side: THREE.DoubleSide });
+const matSubstrate = new THREE.MeshStandardMaterial({
+  color: 0x9bd8ff, metalness: 0.05, roughness: 0.15, transparent: true, opacity: 0.3, depthWrite: false, side: commonSide
+});
 
-function makePanel(w=0.0036, h=0.0036, mat=matGlass){
-  const visualThickness = 0.0004; // Visual thickness
-  const collisionThickness = 1e-6; // Near-zero for collision
-  
-  // Create a group to hold both meshes
+// Thin optics have transparent working faces and a solid, color-coded rim.
+function windowMaterials(color, { opacity = 0.16, rimColor = color, edgeColor = color } = {}) {
+  const face = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, side: commonSide });
+  const rim = new THREE.MeshStandardMaterial({ color: rimColor, metalness: 0.12, roughness: 0.5, side: commonSide });
+  const edge = new THREE.LineBasicMaterial({ color: edgeColor });
+  // BoxGeometry groups its faces by axis in pairs, X, Y, then Z.
+  return { material: [rim, rim, rim, rim, face, face], edge };
+}
+const lensWindow = windowMaterials(0x9bd8ff);
+const polarizerWindow = windowMaterials(0x91f5c0);
+const waveplateWindow = windowMaterials(0xffbf89);
+const faradayWindow = windowMaterials(0xe6adff);
+const splitterWindow = windowMaterials(0xa6b8ff);
+const gratingWindow = windowMaterials(0xc29dff);
+const meterWindow = windowMaterials(0xffdb82, { opacity: 0.1, rimColor: 0xffce6b, edgeColor: 0xffdf8f });
+
+function addOutline(mesh, material, angle = 1) {
+  // EdgesGeometry rounds coordinates to four decimals. Work in mm so it
+  // doesn't merge adjacent samples along the rim of a small curved lens.
+  const mm = new THREE.BufferGeometry();
+  mm.setAttribute('position', mesh.geometry.getAttribute('position').clone());
+  mm.setIndex(mesh.geometry.index);
+  mm.scale(1000, 1000, 1000);
+  const outline = new THREE.LineSegments(new THREE.EdgesGeometry(mm, angle), material);
+  outline.scale.setScalar(0.001);
+  outline.userData.isVisualOnly = true;
+  outline.raycast = () => {};
+  mesh.add(outline);
+  return outline;
+}
+
+function makePanel(w, h, { material, edge } = {}) {
+  const visualThickness = 0.0004;
+  const collisionThickness = 1e-6;
   const group = new THREE.Group();
   
-  // Visual mesh (thick, for display)
-  const visualGeometry = new THREE.BoxGeometry(w, h, visualThickness);
-  const visualMesh = new THREE.Mesh(visualGeometry, mat);
-  visualMesh.castShadow = false;
-  visualMesh.receiveShadow = false;
-  visualMesh.userData.isVisualOnly = true; // Mark as visual-only
-  group.add(visualMesh);
+  // Thick lenses and mirrors build their own surfaces in this group.
+  if (material) {
+    const visualMesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, visualThickness), material);
+    visualMesh.userData.isVisualOnly = true;
+    if (edge) addOutline(visualMesh, edge);
+    group.add(visualMesh);
+  }
   
   // Collision mesh (thin, invisible, for ray tracing)
   const collisionGeometry = new THREE.BoxGeometry(w, h, collisionThickness);
@@ -376,6 +424,84 @@ function _lensSideRaycast(halfW, halfH, radius, betweenFaces) {
   });
 }
 
+// A virtual studio light gives a flat mirror a moving sheen and reveals the
+// curvature of a spherical mirror. No scene reflection or extra render pass.
+function makeMirrorCoating() {
+  return new THREE.ShaderMaterial({
+    side: commonSide, forceSinglePass: true, extensions: { derivatives: true },
+    uniforms: {
+      aspect: { value: new THREE.Vector2() },
+      curvatureSign: { value: 0 },
+      dichroic: { value: false },
+      opacity: { value: 1 }
+    },
+    vertexShader: `
+      varying vec2 faceUV;
+      varying vec3 eye;
+      varying vec3 faceNormal;
+      void main() {
+        faceUV = uv;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        eye = -mv.xyz;
+        faceNormal = normalMatrix * normal;
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `
+      uniform vec2 aspect;
+      uniform float curvatureSign;
+      uniform bool dichroic;
+      uniform float opacity;
+      varying vec2 faceUV;
+      varying vec3 eye;
+      varying vec3 faceNormal;
+
+      void main() {
+        vec3 n = normalize(faceNormal), v = normalize(eye);
+        vec3 r = reflect(-v, n);
+        float grazing = 1.0 - abs(dot(n, v));
+        float u = dot(faceUV - 0.5, vec2(0.82, -0.56)) + dot(r.xy, vec2(0.26, -0.18));
+        float light = 0.07 + 0.48 * smoothstep(-0.48, 0.38, u)
+                    + 0.34 * smoothstep(0.34, 0.68, u);
+        vec3 face = mix(vec3(0.025, 0.064, 0.125), vec3(0.7, 0.85, 0.98), light);
+        if (dichroic) {
+          // A visual cue for the coating, independent of the traced bands.
+          float phase = 3.8 * grazing + 3.3 * u;
+          face = (0.50 + 0.45 * cos(phase + vec3(3.2, 1.3, -0.55))) * (0.55 + light);
+        }
+        float sweep = smoothstep(-0.30, -0.10, u) * (1.0 - smoothstep(-0.10, -0.065, u));
+        float glint = 1.0 - smoothstep(0.005, 0.024, abs(u + 0.025));
+        face = mix(face, vec3(0.96, 0.99, 1.0), 0.78 * sweep + 0.54 * glint);
+        face = mix(face, vec3(0.74, 0.91, 1.0), 0.45 * grazing * grazing);
+        // Distinguish the matte rear of a spherical mirror from its coated
+        // face. Flat mirrors reflect from both sides in BeamBench.
+        if (curvatureSign * dot(n, v) > 0.0) {
+          face = mix(vec3(0.025, 0.044, 0.073), vec3(0.13, 0.2, 0.3), faceUV.y);
+        }
+
+        // A narrow bevel and dark inset follow the aperture at any aspect ratio.
+        vec2 edge = min(faceUV, 1.0 - faceUV) * aspect;
+        float d = min(edge.x, edge.y);
+        float aa = max(0.001, 0.5 * fwidth(d));
+        vec3 rim = mix(vec3(0.84, 0.96, 1.0), vec3(0.018, 0.052, 0.095),
+                       smoothstep(0.012 - aa, 0.012 + aa, d));
+        float inside = smoothstep(0.029 - aa, 0.029 + aa, d);
+        gl_FragColor = vec4(mix(rim, face, inside), mix(1.0, opacity, inside));
+        #include <colorspace_fragment>
+      }`
+  });
+}
+
+// Updating a coating during a slider drag never rebuilds the optical surfaces.
+export function refreshMirrorCoating(el) {
+  const coating = el._coating;
+  const { dichroic, refl } = el.props;
+  const opacity = dichroic ? 0.64 : 0.16 + 0.84 * THREE.MathUtils.clamp(refl ?? 1, 0, 1);
+  coating.uniforms.dichroic.value = !!dichroic;
+  coating.uniforms.opacity.value = opacity;
+  coating.transparent = opacity < 1;
+  coating.depthWrite = !coating.transparent;
+}
+
 export function refreshMirrorVisual(el) {
     if (!el?.mesh) return;
     refreshSubstrate(el);   // flat mirrors may carry a substrate; curved ones model their own
@@ -383,8 +509,8 @@ export function refreshMirrorVisual(el) {
     const group = collisionMesh.children.find(c => c.isGroup);
     if (!group) return;
 
-    // clear visuals
-    while (group.children.length) group.remove(group.children[0]);
+    group.traverse(child => child.geometry?.dispose());
+    group.clear();
     // reset stored physical surfaces for propagation
     el._surfaceMeshes = [];
 
@@ -415,25 +541,27 @@ export function refreshMirrorVisual(el) {
     const invScaleZ = 1 / Math.max(1e-9, absSz);
 
 
-    // Flat mirror visual thickness (unchanged)
-    const tBackFlat = 0.00012;
+    const coating = el._coating ??= makeMirrorCoating();
+    const span = Math.max(1e-9, Math.min(worldW, worldH));
+    coating.uniforms.aspect.value.set(worldW / span, worldH / span);
+    refreshMirrorCoating(el);
     const isCurved = !el.props.flat && Number.isFinite(el.props.R);
+    coating.uniforms.curvatureSign.value = isCurved ? Math.sign(el.props.R) : 0;
 
-    // --- FLAT MIRROR: keep the old rectangular sandwich ---
+    // The thin coating sits at the actual reflection plane. Only the rim
+    // has visual thickness, so it cannot hide the beam at the hit point.
     if (!isCurved) {
-        const back = new THREE.Mesh(new THREE.BoxGeometry(worldW, worldH, tBackFlat), matMirror);
-        back.position.z = -tBackFlat * 0.5;
-        back.userData.isVisualOnly = true;
-        back.userData.element = el;
-        back.scale.set(invScaleX, invScaleY, invScaleZ);
-        group.add(back);
-        el._surfaceMeshes = []; // no special surfaces for flat mirrors
-        const frontFlat = new THREE.Mesh(new THREE.BoxGeometry(worldW, worldH, tBackFlat), matMirror);
-        frontFlat.position.z = tBackFlat * 0.5 + 1e-5;
-        frontFlat.userData.isVisualOnly = true;
-        frontFlat.userData.element = el;
-        frontFlat.scale.set(invScaleX, invScaleY, invScaleZ);
-        group.add(frontFlat);
+        const face = new THREE.Mesh(new THREE.PlaneGeometry(worldW, worldH), coating);
+        const frame = new THREE.BoxGeometry(worldW, worldH, Math.min(0.00046, span * 0.07));
+        frame.setDrawRange(0, 24); // First four sides, leaving both Z faces open.
+        const rim = new THREE.Mesh(frame, matMirrorSide);
+        addOutline(rim, mirrorEdge);
+        for (const part of [rim, face]) {
+            part.userData.isVisualOnly = true;
+            part.userData.element = el;
+            part.scale.set(invScaleX, invScaleY, invScaleZ);
+            group.add(part);
+        }
         return;
     }
 
@@ -535,90 +663,16 @@ export function refreshMirrorVisual(el) {
         backPosAttr.needsUpdate = true;
     }
 
-    // --- Build side wall between front (capGeom) and back (backGeom) ---
-
-    const idxAttr = capGeom.getIndex();
-    if (idxAttr) {
-        const idx = idxAttr.array;
-        const posFront = capGeom.getAttribute('position').array;
-        const posBack  = backGeom.getAttribute('position').array;
-
-        // Find boundary edges (edges used by only one triangle)
-        const edgeMap = new Map();
-        const addEdge = (i1, i2) => {
-            const a = Math.min(i1, i2);
-            const b = Math.max(i1, i2);
-            const key = a + "_" + b;
-            const e = edgeMap.get(key);
-            if (e) {
-                e.count++;
-            } else {
-                edgeMap.set(key, { a, b, count: 1 });
-            }
-        };
-
-        for (let i = 0; i < idx.length; i += 3) {
-            const a = idx[i], b = idx[i+1], c = idx[i+2];
-            addEdge(a, b);
-            addEdge(b, c);
-            addEdge(c, a);
-        }
-
-        const sidePositions = [];
-        const sideIndices = [];
-        let vBase = 0;
-
-        edgeMap.forEach(e => {
-            if (e.count === 1) {
-                const a = e.a;
-                const b = e.b;
-
-                // Front positions
-                const ax = posFront[3*a], ay = posFront[3*a+1], az = posFront[3*a+2];
-                const bx = posFront[3*b], by = posFront[3*b+1], bz = posFront[3*b+2];
-
-                // Back positions (same indices in backGeom)
-                const axb = posBack[3*a], ayb = posBack[3*a+1], azb = posBack[3*a+2];
-                const bxb = posBack[3*b], byb = posBack[3*b+1], bzb = posBack[3*b+2];
-
-                // Quad: (front a, front b, back b, back a)
-                sidePositions.push(
-                    ax,  ay,  az,   // v0
-                    bx,  by,  bz,   // v1
-                    axb, ayb, azb,  // v2
-                    bxb, byb, bzb   // v3
-                );
-
-                // Two triangles for the quad
-                sideIndices.push(
-                    vBase,     vBase+1, vBase+3,
-                    vBase,     vBase+3, vBase+2
-                );
-                vBase += 4;
-            }
-        });
-
-        if (sidePositions.length > 0) {
-            const sideGeom = new THREE.BufferGeometry();
-            sideGeom.setAttribute(
-                'position',
-                new THREE.BufferAttribute(new Float32Array(sidePositions), 3)
-            );
-            sideGeom.setIndex(sideIndices);
-            sideGeom.computeVertexNormals();
-            sideGeom.computeBoundingBox();
-            sideGeom.computeBoundingSphere();
-
-            const sideMesh = new THREE.Mesh(sideGeom, matMirrorSide);
-            sideMesh.userData.isVisualOnly = true;
-            sideMesh.userData.element = el;
-            sideMesh.userData.surfaceKind = 'side';
-            sideMesh.scale.set(invScaleX, invScaleY, invScaleZ);
-            group.add(sideMesh);
-
-            // track as a physical surface
-            el._surfaceMeshes.push(sideMesh);
-        }
+    const sideGeom = _buildSideWallFromMatchedSurfaces(capGeom, backGeom);
+    if (sideGeom) {
+        const side = new THREE.Mesh(sideGeom, matMirrorSide);
+        addOutline(side, mirrorEdge, 25);
+        side.userData.isVisualOnly = true;
+        side.userData.element = el;
+        side.userData.surfaceKind = 'side';
+        side.scale.set(invScaleX, invScaleY, invScaleZ);
+        group.add(side);
+        el._surfaceMeshes.push(side);
     }
 
     // --- Finalize and add meshes (front + back) ---
@@ -626,7 +680,7 @@ export function refreshMirrorVisual(el) {
     // Front mesh (curved)
     capGeom.computeBoundingBox();
     capGeom.computeBoundingSphere();
-    const cap = new THREE.Mesh(capGeom, matMirror);
+    const cap = new THREE.Mesh(capGeom, coating);
     cap.userData.isVisualOnly = true;
     cap.userData.element = el;
     cap.userData.surfaceKind = 'front';
@@ -654,7 +708,7 @@ export function refreshMirrorVisual(el) {
     backGeom.computeBoundingBox();
     backGeom.computeBoundingSphere();
     
-    const back = new THREE.Mesh(backGeom, matMirror);
+    const back = new THREE.Mesh(backGeom, matSubstrate);
     back.userData.isVisualOnly = true;
     back.userData.element = el;
     back.userData.surfaceKind = 'back';
@@ -671,7 +725,8 @@ export function refreshThickLensVisual(el) {
     const group = collisionMesh.children.find(c => c.isGroup);
     if (!group) return;
 
-    while (group.children.length) group.remove(group.children[0]);
+    group.traverse(child => child.geometry?.dispose());
+    group.clear();
     el._surfaceMeshes = [];
     group.rotation.set(0, 0, 0);
 
@@ -735,7 +790,8 @@ export function refreshThickLensVisual(el) {
     el.containsLocalPoint = ({ x, y, z }) => inAperture(x, y) && betweenFaces(x * x + y * y, z);
     const sideGeom = _buildSideWallFromMatchedSurfaces(frontGeom, backGeom);
     if (sideGeom) {
-        const side = new THREE.Mesh(sideGeom, matThickLensSide);
+        const side = new THREE.Mesh(sideGeom, matSubstrate);
+        addOutline(side, lensWindow.edge, 25);
         side.raycast = _lensSideRaycast(worldW / 2, worldH / 2, apertureRadius, betweenFaces);
         side.userData.isVisualOnly = true;
         side.userData.element = el;
@@ -747,7 +803,7 @@ export function refreshThickLensVisual(el) {
 
     frontGeom.computeBoundingBox();
     frontGeom.computeBoundingSphere();
-    const front = new THREE.Mesh(frontGeom, matLens);
+    const front = new THREE.Mesh(frontGeom, matSubstrate);
     front.raycast = _opticalFaceRaycast(0, R1, inAperture);
     front.userData.isVisualOnly = true;
     front.userData.element = el;
@@ -758,7 +814,7 @@ export function refreshThickLensVisual(el) {
 
     backGeom.computeBoundingBox();
     backGeom.computeBoundingSphere();
-    const back = new THREE.Mesh(backGeom, matLens);
+    const back = new THREE.Mesh(backGeom, matSubstrate);
     back.raycast = _opticalFaceRaycast(thickness, R2, inAperture);
     back.userData.isVisualOnly = true;
     back.userData.element = el;
@@ -850,7 +906,7 @@ export function validFocalLength(f){
 
 export function makeLens({f=1.0, label}={}){
   if (!validFocalLength(f)) throw new RangeError('A thin lens needs a finite, nonzero focal length.');
-  const mesh = makePanel(0.0036,0.0036, matLens);
+  const mesh = makePanel(0.0036, 0.0036, lensWindow);
   const el = {
     id: ELEMENT_ID++, type:"lens", mesh, props:{
       label,
@@ -892,7 +948,7 @@ export function makeThickLens({
   [R1, flat1] = surface(R1, flat1, 0.05);
   [R2, flat2] = surface(R2, flat2, -0.05);
 
-  const mesh = makePanel(0.004, 0.004, matLens);
+  const mesh = makePanel(0.004, 0.004);
   const el = {
     id: ELEMENT_ID++, type: "thickLens", mesh,
     props: { R1, R2, flat1, flat2, n, thickness, label },
@@ -928,7 +984,7 @@ export function makeMirror({
   thickness = 1.8e-4,
   label
 } = {}) {
-  const mesh = makePanel(0.004,0.004, matMirror);
+  const mesh = makePanel(0.004, 0.004);
   const el = {
     id: ELEMENT_ID++, type: "mirror", mesh,
     props: { flat, R, refl, n, dichroic, reflBand_nm, transBand_nm, thickness, label },
@@ -972,7 +1028,7 @@ export function makeMirror({
 }
 
 export function makePolarizer({axisDeg=0, label}={}){
-  const mesh = makePanel(0.0036,0.0036, matGlass);
+  const mesh = makePanel(0.0036, 0.0036, polarizerWindow);
   const el = {
     id: ELEMENT_ID++, type:"polarizer", mesh, props:{ axisDeg, label },
     abcd(q){ return q; },
@@ -990,7 +1046,7 @@ export function makePolarizer({axisDeg=0, label}={}){
 }
 
 export function makeWaveplate({type="HWP", delta=Math.PI, axisDeg = 0, label}={}){
-  const mesh = makePanel(0.0036,0.0036, matWave);
+  const mesh = makePanel(0.0036, 0.0036, waveplateWindow);
   const el = {
     id: ELEMENT_ID++, type:"waveplate", mesh, props:{ delta, type, axisDeg, label },
     abcd(q){ return q; },
@@ -1000,7 +1056,7 @@ export function makeWaveplate({type="HWP", delta=Math.PI, axisDeg = 0, label}={}
 }
 
 export function makeFaraday({phiDeg=45, label}={}){
-  const mesh = makePanel(0.0036,0.0036, matFaraday);
+  const mesh = makePanel(0.0036, 0.0036, faradayWindow);
   const el = {
     id: ELEMENT_ID++, type:"faraday", mesh, props:{ phiDeg, label },
     abcd(q){ return q; },
@@ -1010,7 +1066,7 @@ export function makeFaraday({phiDeg=45, label}={}){
 }
 
 export function makeBeamSplitter({R=0.5, polarizing=false, polTransmit="Vertical", label} = {}) {
-  const mesh = makePanel(0.0036, 0.0036, matBS);
+  const mesh = makePanel(0.0036, 0.0036, splitterWindow);
   const el = {
     id: ELEMENT_ID++, type:"beamSplitter", mesh, props:{ R, polarizing, polTransmit, label },
     abcd(q){ return q; }, jones(j){ return j; }
@@ -1019,7 +1075,7 @@ export function makeBeamSplitter({R=0.5, polarizing=false, polTransmit="Vertical
 }
 
 export function makeBeamBlock({label} = {}) {
-  const mesh = makePanel(0.0042, 0.0042, matBlock);
+  const mesh = makePanel(0.0042, 0.0042, { material: matBlock });
   const el = {
     id: ELEMENT_ID++, type:"beamBlock", mesh, props:{ label },
     abcd(q){ return q; }, jones(j){ return j; }
@@ -1085,7 +1141,7 @@ export function makeIris({ apertureDiameter = 0.002, label } = {}) {
 }
 
 export function makeGrating({mode="reflective", d_um=1.0, orders=1, label} = {}) {
-  const mesh = makePanel(0.0042, 0.0042, matGrating);
+  const mesh = makePanel(0.0042, 0.0042, gratingWindow);
   const el = {
     id: ELEMENT_ID++, type:"grating", mesh, props:{ mode, d_um, orders, label },
     abcd(q){ return q; }, jones(j){ return j; }
@@ -1120,10 +1176,6 @@ export function hasSubstrate(el) {
   return supportsSubstrate(el) && !!el.props.substrate && Number(el.props.substrateThickness) > 0;
 }
 
-const matSubstrate = new THREE.MeshStandardMaterial({
-  color: 0x9bd8ff, metalness: 0.05, roughness: 0.15, transparent: true, opacity: 0.3, depthWrite: false, side: THREE.DoubleSide
-});
-
 /** Builds, resizes or removes the substrate slab to match the element's props. */
 export function refreshSubstrate(el) {
   if (!el?.mesh) return;
@@ -1152,11 +1204,7 @@ export function refreshSubstrate(el) {
   slab.position.z = gap + depth / 2;
   slab.userData.element = el;
   slab.userData.isSubstrate = true;
-  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(slab.geometry),
-    new THREE.LineBasicMaterial({ color: 0x9bd8ff, transparent: true, opacity: 0.6 }));
-  edges.raycast = () => {};
-  edges.userData.isVisualOnly = true;
-  slab.add(edges);
+  addOutline(slab, new THREE.LineBasicMaterial({ color: 0x9bd8ff, transparent: true, opacity: 0.6 }));
   el.mesh.add(slab);
   el._substrateMesh = slab;
 }
@@ -1226,12 +1274,10 @@ export function refreshCustomShapeVisual(el) {
 
   const oldEdges = mesh.children.find(child => child.userData.isShapeEdges);
   if (oldEdges) { mesh.remove(oldEdges); oldEdges.geometry.dispose(); oldEdges.material.dispose(); }
-  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 25),
-    new THREE.LineBasicMaterial({ color: new THREE.Color(0x9bd8ff).lerp(new THREE.Color(0xffffff), r), transparent: true, opacity: 0.85 - 0.3 * r }));
+  const edges = addOutline(mesh, new THREE.LineBasicMaterial({
+    color: new THREE.Color(0x9bd8ff).lerp(new THREE.Color(0xffffff), r), transparent: true, opacity: 0.85 - 0.3 * r
+  }), 25);
   edges.userData.isShapeEdges = true;
-  edges.userData.isVisualOnly = true;
-  edges.raycast = () => {};
-  mesh.add(edges);
 
   placeCustomShapeLabel(el);
 }
@@ -1266,12 +1312,16 @@ export function makeCustomShape({ points, thickness = 0.005, n = 1.5, surface = 
 }
 
 export function makeMultimeter({label} = {}){
-  const mesh = makePanel(0.0034, 0.0034, matMeter);
+  const mesh = makePanel(0.0034, 0.0034, meterWindow);
   const el = {
     id: ELEMENT_ID++, type:"multimeter", mesh, props:{ label },
     abcd(q){ return q; }, jones(j){ return j; }
   };
-  mesh.userData.element = el; updateElementLabel(el); return el;
+  mesh.userData.element = el;
+  updateElementLabel(el);
+  // Keep the label off the middle of the sensing window in a top view.
+  mesh.children.find(child => child.isSprite).position.set(0.0022, 0.0007, 0);
+  return el;
 }
 
 export function updateElementLabel(el){
@@ -1300,4 +1350,12 @@ export function updateElementLabel(el){
         el.type === "customShape" ? `Shape (${customShapeMaterialName(el.props)}, ${el.props.surface === 'fresnel' ? 'Fresnel' : `R=${Math.round((el.props.reflectance ?? 0) * 100)}%`})` : "";
 
     updateObjectLabel(el.mesh, hasCustomLabel ? customLabel : defaultText);
+    // Keep the beam visible through the window when looking down on the bench.
+    if (['lens', 'thickLens', 'polarizer', 'waveplate', 'faraday', 'beamSplitter', 'grating'].includes(el.type)) {
+        const { width, height } = el.mesh.geometry.parameters;
+        const label = el.mesh.children.find(child => child.isSprite);
+        // A reflective grating fans orders out along both sides of the plate.
+        if (el.type === 'grating' && el.props.mode === 'reflective') label.position.set(0, height * 0.6, 0);
+        else label.position.set(width * 0.62, height * 0.8, 0);
+    }
 }

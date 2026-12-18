@@ -10,6 +10,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js?v=1.1.0';
 // Interface modules
 import { Panel, h, captureFocus, restoreFocus, formatNumber } from './ui-kit.js?v=1.1.0';
 import * as Shell from './ui-shell.js?v=1.1.0';
+import { setupExampleGallery } from './example-gallery.js?v=1.1.0';
 import { icon, describeElement, CATEGORIES } from './ui-icons.js?v=1.1.0';
 
 // Import local modules
@@ -23,7 +24,7 @@ import {
   makePolarizer, makeWaveplate, makeFaraday,
   makeBeamSplitter, makeBeamBlock, makeIris, makeGrating,
   updateElementLabel,
-  refreshMirrorVisual, refreshThickLensVisual,
+  refreshMirrorVisual, refreshMirrorCoating, refreshThickLensVisual,
   thickLensRadius, THICK_LENS_MIN_RADIUS,
   makeCustomShape, refreshCustomShapeVisual,
   refreshSubstrate, supportsSubstrate, copySubstrateProps, customShapeMaterialName
@@ -102,7 +103,11 @@ function buildGridLines({ size, divisions, keep, opacity, renderOrder }) {
     }
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
-    const material = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity, toneMapped: false });
+    // The grid draws first. It must not cut dark lines into beams or windows
+    // behind the bench plane when viewing a reflection through an optic.
+    const material = new THREE.LineBasicMaterial({
+        color: 0xffffff, transparent: true, opacity, depthWrite: false, toneMapped: false
+    });
     const lines = new THREE.LineSegments(geometry, material);
     lines.renderOrder = renderOrder; // fixed order: grid first, then beams and labels
     return lines;
@@ -117,26 +122,24 @@ function readBackdropPref() {
     try { return localStorage.getItem('beambench.backdrop'); } catch { return null; }
 }
 
-let gridPreset = BACKDROPS.graphite;
-
 // Major lines only help up close. Zoomed out, the 10 mm lines blur into an even haze while brighter
 // 100 mm lines would crawl across pixels, so their extra brightness fades out with camera distance.
 function updateGridEmphasis() {
+    const gridPreset = BACKDROPS[params.backdrop];
     const t = THREE.MathUtils.smoothstep(camera.position.distanceTo(orbit.target), 0.2, 0.6);
     majorGrid.material.opacity = THREE.MathUtils.lerp(gridPreset.major, gridPreset.minor, t);
 }
 
 function applyBackdrop(name) {
-    const preset = BACKDROPS[name] ?? BACKDROPS.graphite;
-    gridPreset = preset;
+    params.backdrop = typeof name === 'string' && Object.hasOwn(BACKDROPS, name) ? name : 'graphite';
+    const preset = BACKDROPS[params.backdrop];
     renderer.setClearColor(preset.color, 1);
     scene.fog.color.setHex(preset.color);
     minorGrid.material.opacity = preset.minor;
     updateGridEmphasis();
     document.querySelectorAll('[data-backdrop]').forEach(button => {
-        button.setAttribute('aria-checked', String(button.dataset.backdrop === name));
+        button.setAttribute('aria-checked', String(button.dataset.backdrop === params.backdrop));
     });
-    try { localStorage.setItem('beambench.backdrop', name); } catch { /* storage unavailable */ }
 }
 const axes = new THREE.AxesHelper(0.025);
 scene.add(axes);
@@ -156,10 +159,13 @@ const params = {
     unlimitedInteractions: true,
     intensityThresholdPercent: DEFAULT_INTENSITY_THRESHOLD_PERCENT,
     beamWidthScale: 1,
+    mixBeamColors: true,
     showPolarization: true,
     showGrid: true,
+    originAxes: 'followGrid',
     showLabels: true,
     labelFontSize: 1.0,
+    backdrop: readBackdropPref() ?? 'graphite',
     resetView: () => setOrbitView(defaultCameraPosition, new THREE.Vector3())
 };
 
@@ -191,8 +197,8 @@ function doRecompute() {
             clampToPlaneXZ, refreshAfterRecompute, causticSource, sketchSegments, reportInteractionCount
         });
         if (causticSource) BeamCaustic.update(causticPaths);
-        // The rest of the Inspector is debounced. Keep the plot live while dragging.
-        if (updateSelectedPlot) updateSelectedPlot(meterLastInfo.get(tcontrols.object?.userData?.element?.id)?.profile);
+        // The rest of the Inspector is debounced. Keep both plots live while dragging.
+        if (updateSelectedPlot) updateSelectedPlot(meterLastInfo.get(tcontrols.object?.userData?.element?.id));
         if (sketchSegments) SetupSketch.open(Sources.sources, elements, sketchSegments);
     });
 }
@@ -290,6 +296,20 @@ Shell.initShell({
     }
 });
 
+let activeExample = null;
+setupExampleGallery(openExample);
+
+function openExample(example) {
+    try {
+        // A fresh identity distinguishes reopening the same example from editing it.
+        State.openSetup(example.build(), { example: { ...example } });
+        if (!Shell.isInspectorVisible()) Shell.toast(example.tip, { duration: 6500 }).classList.add('example-toast');
+    } catch (error) {
+        console.error(error);
+        Shell.toast('Could not open this example.', { tone: 'error' });
+    }
+}
+
 function saveSetup() {
     State.saveState();
     Shell.toast('Setup saved as optical_setup.json', { tone: 'ok' });
@@ -327,6 +347,54 @@ function frameAll() {
     setOrbitView(center.clone().addScaledVector(direction, distance), center);
 }
 
+// Fit the layout between the panels. A lower angle reveals the mirror
+// coatings and the height difference between passes in the compressor.
+function frameExample(example) {
+    const box = sceneBounds();
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    const direction = new THREE.Vector3(0, 1, example.viewSlope ?? .38).normalize();
+    const rect = app.getBoundingClientRect();
+    const library = document.getElementById('library');
+    // Measure the final panel width even when a phone is collapsing the library.
+    library.getAnimations().find(animation => animation.transitionProperty === 'width')?.finish();
+    const left = library.getBoundingClientRect().right - rect.left;
+    const tools = document.getElementById('view-tools').getBoundingClientRect();
+    const right = tools.bottom < rect.height / 2 ? rect.width - 8 : tools.left - rect.left;
+    const availableRight = Math.min(right, Shell.isInspectorVisible()
+        ? document.getElementById('inspector').getBoundingClientRect().left - rect.left : rect.width);
+    const height = Math.max(
+        (size.x + .028) * rect.height / Math.max(130, availableRight - left),
+        (size.z * direction.y + size.y * direction.z + .022) * rect.height / Math.max(130, rect.height - 155)
+    );
+    const slope = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+    const distance = height / slope + (size.y * direction.y + size.z * direction.z) / 2;
+    center.x += (rect.width - left - availableRight) / 2 * slope * distance / rect.height;
+    setOrbitView(center.clone().addScaledVector(direction, distance), center);
+}
+
+function restoreView(view) {
+    const example = view?.example ?? null;
+    if (activeExample === example) return; // Ordinary edits keep the current camera.
+    activeExample = example;
+    document.querySelector('.example-toast')?.remove();
+    BeamCaustic.close();
+    if (view?.library) {
+        Shell.setLibraryMode(view.library, false);
+        Shell.setInspectorVisible(view.inspector, false);
+    }
+    if (example) Shell.showInspectorTab('selection');
+    if (view?.position) {
+        setOrbitView(view.position, view.target);
+    } else if (example) {
+        if (window.matchMedia('(max-width: 1000px)').matches) Shell.setLibraryMode('rail', false);
+        if (window.matchMedia('(max-width: 760px)').matches) {
+            Shell.setInspectorVisible(false, false);
+        }
+        frameExample(example);
+    }
+}
+
 function topView() {
     const target = orbit.target.clone();
     const distance = Math.max(camera.position.distanceTo(target), 0.02);
@@ -334,8 +402,6 @@ function topView() {
 }
 
 /* ========= Scene settings panel ========= */
-let beamWidthScaleController, showGridController, showLabelsController, labelFontSizeController, showPolarizationController;
-
 function applyLabelAppearance(object) {
     const label = object.children.find(child => child.isSprite);
     if (!label) return;
@@ -350,12 +416,22 @@ function refreshLabels() {
 }
 
 function syncViewToggles() {
+    grid.visible = params.showGrid;
+    axes.visible = params.originAxes === 'followGrid' ? params.showGrid : params.originAxes === 'show';
+    pol.setVisible(polGroup, params.showPolarization);
     for (const key of ['showGrid', 'showLabels', 'showPolarization']) Shell.setViewToggle(key, params[key]);
 }
 
+// Apply a complete setup after its objects exist, without firing individual edit handlers.
+function refreshSceneSettings() {
+    for (const controller of scenePanel.controllersRecursive()) controller.updateDisplay(true);
+    interactionLimit.disable(params.unlimitedInteractions);
+    applyBackdrop(params.backdrop);
+    refreshLabels();
+}
+
 function toggleParam(key) {
-    const controller = { showGrid: showGridController, showLabels: showLabelsController, showPolarization: showPolarizationController }[key];
-    controller?.setValue(!params[key]);
+    fDisplay.controllers.find(c => c.property === key)?.setValue(!params[key]);
 }
 
 const scenePanel = new Panel(document.getElementById('pane-scene'), { key: 'scene' });
@@ -400,12 +476,16 @@ function reportInteractionCount(count, limit, branchLimitReached) {
 }
 
 const fDisplay = scenePanel.addFolder('Display');
-beamWidthScaleController = live(fDisplay.add(params, "beamWidthScale", 0.01, 300, 0.01).name("Beam width scale (x)"), doRecompute);
+const beamWidthScaleController = live(fDisplay.add(params, "beamWidthScale", 0.01, 300, 0.01).name("Beam width scale (x)"), doRecompute);
 beamWidthScaleController.title('Visual magnification of the drawn beam width. Does not change the physics.');
-showPolarizationController = fDisplay.add(params, "showPolarization").name("Polarization markers").onChange(v => { pol.setVisible(polGroup, v); doRecompute(); syncViewToggles(); });
-showGridController = fDisplay.add(params, 'showGrid').name('Grid').onChange(v => { grid.visible = v; syncViewToggles(); });
-showLabelsController = fDisplay.add(params, 'showLabels').name('Labels').onChange(refreshLabels);
-labelFontSizeController = fDisplay.add(params, 'labelFontSize', 0.1, 5, 0.1).name('Label size (x)').onChange(refreshLabels);
+const mixBeamColorsController = fDisplay.add(params, 'mixBeamColors').name('Blend overlapping beams').onChange(doRecompute);
+mixBeamColorsController.title('Show soft Gaussian profiles and add overlapping colors in 3D. Bright regions can saturate. Detector readings stay the same.');
+fDisplay.add(params, 'showPolarization').name('Polarization markers').onChange(() => { syncViewToggles(); doRecompute(); });
+fDisplay.add(params, 'showGrid').name('Grid').onChange(syncViewToggles);
+fDisplay.add(params, 'originAxes', { Show: 'show', Hide: 'hide', 'Follow grid': 'followGrid' })
+    .name('Origin axes').onChange(syncViewToggles);
+fDisplay.add(params, 'showLabels').name('Labels').onChange(refreshLabels);
+fDisplay.add(params, 'labelFontSize', 0.1, 5, 0.1).name('Label size (x)').onChange(refreshLabels);
 
 const fBackdrop = scenePanel.addFolder('Backdrop');
 const swatches = h('div', 'swatches', { role: 'radiogroup', 'aria-label': 'Workspace backdrop' });
@@ -415,11 +495,15 @@ for (const [name, preset] of Object.entries(BACKDROPS)) {
     sample.style.setProperty('--swatch', `#${preset.color.toString(16).padStart(6, '0')}`);
     sample.style.backgroundColor = `#${preset.color.toString(16).padStart(6, '0')}`;
     button.append(sample, document.createTextNode(preset.label));
-    button.addEventListener('click', () => applyBackdrop(name));
+    button.addEventListener('click', () => {
+        applyBackdrop(name);
+        // Loading someone else's setup must leave the browser's preferred backdrop alone.
+        try { localStorage.setItem('beambench.backdrop', name); } catch { /* storage unavailable */ }
+    });
     swatches.append(button);
 }
 fBackdrop.addNode(swatches);
-applyBackdrop(BACKDROPS[readBackdropPref()] ? readBackdropPref() : 'graphite');
+applyBackdrop(params.backdrop);
 
 const fCamera = scenePanel.addFolder('Camera');
 fCamera.addButtons([
@@ -1498,7 +1582,28 @@ const commonActions = () => [
     { icon: 'trash', title: 'Delete (Del)', danger: true, onClick: deleteSelectedElements },
 ];
 
+function renderExampleGuide(example) {
+    const node = h('div', 'example-guide', {}, [
+        h('div', 'insp-kicker', { text: 'Optical example' }),
+        h('h3', '', { text: example.title }),
+        h('p', '', { text: example.detail }),
+        h('p', 'example-tip', {}, [h('strong', '', { text: 'Try this' }), example.tip])
+    ]);
+    const target = elements.find(el => el.props.label === example.target)?.mesh
+        ?? Sources.sources.find(src => src.props.label === example.target)?.group;
+    if (target) {
+        const inspect = h('button', 'bb-btn bb-btn--primary', { type: 'button', text: 'Inspect ' + example.target });
+        inspect.addEventListener('click', () => _replaceSelection([target]));
+        node.append(inspect);
+    }
+    const restart = h('button', 'bb-btn', { type: 'button', text: 'Restart example' });
+    restart.addEventListener('click', () => openExample(example));
+    node.append(restart, h('small', '', { text: 'Deselect components to return to this guide.' }));
+    insp.addNode(node);
+}
+
 function renderEmptyInspector() {
+    if (activeExample) return renderExampleGuide(activeExample);
     const node = h('div', 'insp-empty');
     node.innerHTML = `<div class="insp-empty-art">${icon('cursor', { size: 30 })}</div>
         <h3>Nothing selected</h3>
@@ -1725,13 +1830,13 @@ function renderSurfaceHits(faces, fresnel) {
 
 function renderOutput(info, tag) {
     const isMeter = tag?.type === 'multimeter';
-    if (isMeter && info.profile?.spots.length) updateSelectedPlot = renderDetectorPlot(insp, tag, info.profile);
+    if (isMeter) updateSelectedPlot = renderDetectorPlot(insp, tag, info);
     const section = insp.addFolder(isMeter ? 'Detector reading' : 'Output beam');
     if (info.branchLimitReached) section.addNote('Branch limit reached. This reading may be incomplete.');
     const multiple = isMeter && info.contributions > 1;
     if (multiple) {
         section.badge(`${info.contributions} contributions`);
-        section.addNote('The profile and total intensity add all arrivals without interference. Beam properties, polarization and alignment describe the strongest contribution.', 'muted');
+        section.addNote('Both plots and the total intensity add all arrivals without interference. Beam properties, polarization and alignment describe the strongest contribution.', 'muted');
     }
     const metrics = section.addMetrics();
     const fixed = (value, digits) => Number.isFinite(value) ? value.toFixed(digits) : "—";
@@ -2127,11 +2232,17 @@ function renderElementInspector(selObj) {
         }
 
         const reflCtrl = live(elFolder.add(ui, "m_refl", 0, 1, 0.01).name("Reflectance"),
-            v => { e.props.refl = Math.min(1, Math.max(0, Number(v))); updateElementLabel(e); GizmoUI.correctLabelScale(e.mesh, params.labelFontSize); doRecompute(); });
+            v => {
+                e.props.refl = Math.min(1, Math.max(0, Number(v)));
+                refreshMirrorCoating(e);
+                updateElementLabel(e); GizmoUI.correctLabelScale(e.mesh, params.labelFontSize);
+                doRecompute();
+            });
 
         elFolder.add(ui, "m_dich").name("Dichroic")
             .onChange(v => {
                 e.props.dichroic = !!v;
+                refreshMirrorCoating(e);
                 updateElementLabel(e); GizmoUI.correctLabelScale(e.mesh, params.labelFontSize);
                 reflCtrl.disable(!!v);
                 doRecompute(); refreshAfterRecompute();
@@ -2372,13 +2483,17 @@ const recreateFuncs = {
 };
 
 State.init({
-    params, sources: Sources.sources, elements, selectable, ugiPickables, scene, grid, tcontrols,
+    params, sources: Sources.sources, elements, selectable, ugiPickables, scene, tcontrols,
     addSource: Sources.addSource, addElement, removeSourceByGroup: Sources.removeSourceByGroup, syncSourceW0ZR: Sources.syncSourceW0ZR,
-    doRecompute, clearSelection: _clearSelection, refreshLabels,
+    doRecompute, clearSelection: _clearSelection, refreshSceneSettings,
+    captureView: () => ({
+        example: activeExample, position: camera.position.clone(), target: orbit.target.clone(),
+        library: document.documentElement.dataset.library, inspector: Shell.isInspectorVisible()
+    }),
+    restoreView,
     notify: (tone, message) => Shell.toast(message, { tone }),
     onHistoryChange: () => Shell.setHistoryState({ canUndo: State.canUndo(), canRedo: State.canRedo() }),
     Ruler, GizmoUI,
-    beamWidthScaleController, intensityThresholdController, showGridController, showLabelsController, labelFontSizeController,
     recreateFuncs, refreshMirrorVisual, refreshThickLensVisual, refreshSubstrate, copySubstrateProps
 });
 
