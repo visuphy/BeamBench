@@ -6,7 +6,7 @@
 
 ### [🚀 Open BeamBench](https://visuphy.org/BeamBench/beambench.html) · [About BeamBench](https://visuphy.org/BeamBench/)
 
-![BeamBench: a glass prism splits white light into a spectrum, and a HeNe laser passes a quarter-wave plate and a polarizing beam splitter, with live detector readings](Screenshot.webp)
+![A prism directs white light onto a grating in BeamBench. Two rainbow spectra flank the white central beam. The Inspector shows the central detector’s beam profile and spectrum.](Screenshot.webp)
 
 ## Features
 

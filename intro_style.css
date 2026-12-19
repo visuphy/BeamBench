@@ -78,11 +78,14 @@ h2 {
 }
 
 .play-button {
+    /* Keep the grating and both spectra clear in the preview. */
+    position: relative;
+    top: 26%;
     display: flex;
     justify-content: center;
     align-items: center;
-    width: 80px; /* Size of the button background */
-    height: 80px;
+    width: min(80px, 11%);
+    aspect-ratio: 1;
     background-color: rgba(255, 255, 255, 0.8); /* Semi-transparent white background */
     border-radius: 50%; /* Circular button */
     opacity: 0.5; /* 50% transparent as requested */
@@ -90,11 +93,9 @@ h2 {
     box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2);
 }
 
-.play-button i.fa-play {
-    font-size: 36px; /* Size of the play icon */
-    color: #343a40; /* Dark icon color */
-    /* Adjust icon position slightly if needed */
-    transform: translateX(2px);
+.play-button i.fa-rocket {
+    font-size: clamp(16px, 4vw, 36px);
+    color: #343a40;
 }
 
 .simulator-preview:hover .play-link {
@@ -210,13 +211,6 @@ h2 {
     h2 {
         font-size: 1.4em;
     }
-    .play-button {
-        width: 70px;
-        height: 70px;
-    }
-    .play-button i.fa-play {
-        font-size: 30px;
-    }
     .info-section {
         font-size: 0.9em;
     }
@@ -243,13 +237,6 @@ h2 {
     }
     .simulator-preview {
         margin: 15px auto;
-    }
-    .play-button {
-        width: 60px;
-        height: 60px;
-    }
-    .play-button i.fa-play {
-        font-size: 24px;
     }
     .info-section {
         font-size: 0.85em;
