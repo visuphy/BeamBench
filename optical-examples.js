@@ -184,9 +184,10 @@ function rightAnglePrism() {
 }
 
 function threePolarizers() {
-  const polarizer = (label, x, axisDeg) => optic('polarizer', label, { axisDeg }, x, 0, 0, 14);
+  // Tilt the outer plates to separate the returns without changing their projected axes.
+  const polarizer = (label, x, axisDeg, heading) => optic('polarizer', label, { axisDeg }, x, 0, heading, 14);
   return setup([source('Laser', -64, 0, 132, 633, 1000)], [
-    polarizer('First', -34, 0), polarizer('Middle', -4, 45), polarizer('Crossed', 26, 90),
+    polarizer('First', -34, 0, 45), polarizer('Middle', -4, 45, 0), polarizer('Crossed', 26, 90, 45),
     detector('Output', 56, 0, 0, 12)
   ], true);
 }
@@ -272,7 +273,7 @@ export const examples = [
   {
     id: 'polarizers', title: 'Three polarizers', build: threePolarizers,
     summary: 'Let light through crossed polarizers by adding a third.',
-    detail: 'The first and last polarizers have perpendicular axes. A middle polarizer at 45° transmits half the incident power. The last polarizer transmits half of that, so 25% reaches Output.',
+    detail: 'The middle polarizer at 45° transmits half the power between crossed polarizers. The last passes half of that, so 25% reaches Output. The two tilted plates send rejected light sideways.',
     tip: 'Set the middle transmission axis to 0° or 90° to extinguish the output. Try 22.5° for 12.5% transmission.',
     target: 'Middle'
   }

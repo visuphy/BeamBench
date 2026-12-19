@@ -55,7 +55,7 @@ const previews = {
         glass('M91 26H149L91 84Z') + ray('M106 9H134M207 6L217 32', '#f4cd72', 2) +
         '<path d="M120 55L212 19" fill="none" stroke="#55ec96" stroke-opacity=".55" stroke-dasharray="4 5"/>',
     polarizers: () => ray('M18 45H120', '#ff7477', 3) + ray('M120 45H180', '#ff7477', 2) +
-        ray('M180 45H222', '#ff7477', 1.3) +
+        ray('M180 45H222M60 45V82M180 45V8', '#ff7477', 1.3) +
         [0,45,90].map((angle, i) => `<g transform="translate(${60+60*i} 45) rotate(${-angle})">
             <circle r="17" fill="#222f3f" stroke="#91f5c0"/>${ray('M-11 0H11M-9 -6H9M-9 6H9', '#91f5c0')}</g>`).join('')
 };

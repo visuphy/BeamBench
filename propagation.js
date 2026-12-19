@@ -438,6 +438,16 @@ function applyDielectric(path, face, nextMedia, { reflected = face.tir, surface,
   focusCylinder(path, face.cylinder, normal, n1, n2, reflected);
 }
 
+// The polarizer projects onto its transmission axis in the incoming beam's
+// basis. Subtract that complex field before rotating the remainder on reflection.
+function splitPolarizer(path, el) {
+  const transmitted = el.jones(path.J, path);
+  const reflected = path.J.map((c, i) => new Complex(c.re - transmitted[i].re, c.im - transmitted[i].im));
+  // Suppress roundoff for aligned input even when the intensity threshold is zero.
+  if (jNorm(reflected) <= 8 * Number.EPSILON * jNorm(path.J)) return null;
+  return { up: path.basisUp, transmitted, reflected };
+}
+
 // Resolve the complex field in the splitter's own transverse frame. The
 // incident beam may have acquired a different vertical after any 3D fold.
 function splitPolarization(path, panelUp, transmitVertical) {
@@ -460,7 +470,7 @@ export function recompute(context) {
     beamGroup, polGroup, tcontrols,
     ribbonMeshes, gratingLastInfo, meterLastInfo, elementLastInfo,
     syncSourceW0ZR,
-    clampToPlaneXZ, refreshAfterRecompute, causticSource, sketchSegments, reportInteractionCount
+    refreshAfterRecompute, causticSource, sketchSegments, reportInteractionCount
   } = context;
 
   const selectedMeter = tcontrols.object?.userData?.element;
@@ -818,9 +828,8 @@ export function recompute(context) {
     ...extra
   });
 
-  // Seed paths per source (forward & backward) â€” with broadband spectral sampling
+  // Trace the saved source orientation directly, including its transverse axes.
   for (const s of sources) {
-    clampToPlaneXZ(s.group);
     const media = initialMediaAt(s.group.position);
     syncSourceW0ZR(s, mediumIndex(media.at(-1), s.props.wavelength_nm));
 
@@ -1305,11 +1314,12 @@ export function recompute(context) {
         continue;
       }
 
-      /* ---------- Beam Splitter / PBS ---------- */
-      if(el.type === "beamSplitter"){
+      /* ---------- Beam splitter, PBS or reflective polarizer ---------- */
+      const polarizerSplit = el.type === 'polarizer' && el.props.reflectRejected && splitPolarizer(path, el);
+      if (el.type === 'beamSplitter' || polarizerSplit) {
         const R = Math.min(1, Math.max(0, el.props.R ?? 0.5));
-        const split = el.props.polarizing && splitPolarization(path,
-          new THREE.Vector3(0, 1, 0).applyQuaternion(qW_hit), el.props.polTransmit === 'Vertical');
+        const split = polarizerSplit || (el.props.polarizing && splitPolarization(path,
+          new THREE.Vector3(0, 1, 0).applyQuaternion(qW_hit), el.props.polTransmit === 'Vertical'));
         const footprint = markFace(path, nWorld_hit, { reflective: split ? jNorm(split.reflected) > 0 : R > 0 });
 
         const transmitted = cloneBranch(path, 'Transmitted');
@@ -1328,9 +1338,8 @@ export function recompute(context) {
         reflected.basisUp = reflectedPol.basisUp;
         appendOutputSample(reflected, footprint);
 
-        if (jNorm(transmitted.J) > 0) recordComponent(transmitted);
-        if (jNorm(reflected.J) > 0) recordComponent(reflected);
-
+        if (jNorm(transmitted.J) > 0) recordComponent(transmitted, polarizerSplit ? { polarizerPort: 'Transmitted' } : {});
+        if (jNorm(reflected.J) > 0) recordComponent(reflected, polarizerSplit ? { polarizerPort: 'Reflected' } : {});
 
         enqueueBranch(transmitted);
         enqueueBranch(reflected);

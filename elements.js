@@ -864,12 +864,6 @@ export function updateObjectLabel(object, text){
   return true;
 }
 
-export function clampToPlaneXZ(obj){
-  obj.rotation.order = 'YXZ';
-  const e = new THREE.Euler().setFromQuaternion(obj.quaternion, 'YXZ');
-  obj.rotation.set(e.x, e.y, 0);
-}
-
 function axisAngleInUV(el, ctx, axisDeg){
   const qW = el.mesh.getWorldQuaternion(new THREE.Quaternion());
   const xW = new THREE.Vector3(1,0,0).applyQuaternion(qW).normalize();
@@ -1027,10 +1021,10 @@ export function makeMirror({
   return el;
 }
 
-export function makePolarizer({axisDeg=0, label}={}){
+export function makePolarizer({axisDeg=0, reflectRejected=true, label}={}){
   const mesh = makePanel(0.0036, 0.0036, polarizerWindow);
   const el = {
-    id: ELEMENT_ID++, type:"polarizer", mesh, props:{ axisDeg, label },
+    id: ELEMENT_ID++, type:"polarizer", mesh, props:{ axisDeg, reflectRejected, label },
     abcd(q){ return q; },
     jones(j, ctx) {
       const th = axisAngleInUV(this, ctx, this.props.axisDeg);

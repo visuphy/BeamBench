@@ -19,7 +19,6 @@ import * as Ruler from './ruler.js?v=1.1.0';
 import * as State from './state.js?v=1.1.0';
 import * as Sources from './sources.js?v=1.1.0';
 import {
-  clampToPlaneXZ,
   makeLens, validFocalLength, makeThickLens, makeMirror, makeMultimeter,
   makePolarizer, makeWaveplate, makeFaraday,
   makeBeamSplitter, makeBeamBlock, makeIris, makeGrating,
@@ -77,17 +76,17 @@ function setOrbitView(position, target) {
 }
 
 /* ========= Transform Controls & Gizmo Mode UI ========= */
-GizmoUI.setup({
-    camera,
-    domElement: renderer.domElement,
-    scene,
-    orbit,
-    recomputeFn: doRecompute,
-    pushHistoryFn: () => State.pushHistory(),
-    refreshSelectedUIFn: refreshSelectedUI,
-    applyDirectTransformFn: applyDirectFromUI
+const tcontrols = GizmoUI.setup({
+    camera, domElement: renderer.domElement, orbit,
+    pushHistoryFn: State.pushHistory,
+    applyDirectTransformFn: applyDirectFromUI,
+    onStart: captureSelection,
+    onTransform: applySelectionTransform,
+    onFinish(changed) {
+        if (changed) State.pushHistory();
+        refreshSelectedUI();
+    }
 });
-const tcontrols = GizmoUI.tcontrols.main;
 
 // Ground grid (10 mm cells with 100 mm major lines) and axes.
 // Minor and major lines come from the same 10 mm lattice as the original GridHelper(120, 12000), but never
@@ -160,7 +159,7 @@ const params = {
     intensityThresholdPercent: DEFAULT_INTENSITY_THRESHOLD_PERCENT,
     beamWidthScale: 1,
     mixBeamColors: true,
-    showPolarization: true,
+    showPolarization: false,
     showGrid: true,
     originAxes: 'followGrid',
     showLabels: true,
@@ -194,7 +193,7 @@ function doRecompute() {
             beamGroup, polGroup, tcontrols,
             ribbonMeshes, gratingLastInfo, meterLastInfo, elementLastInfo,
             syncSourceW0ZR: Sources.syncSourceW0ZR,
-            clampToPlaneXZ, refreshAfterRecompute, causticSource, sketchSegments, reportInteractionCount
+            refreshAfterRecompute, causticSource, sketchSegments, reportInteractionCount
         });
         if (causticSource) BeamCaustic.update(causticPaths);
         // The rest of the Inspector is debounced. Keep both plots live while dragging.
@@ -415,10 +414,31 @@ function refreshLabels() {
     syncViewToggles();
 }
 
+const polarizationButton = document.querySelector('#view-tools [data-toggle="showPolarization"]');
+const polarizationSwitch = document.getElementById('inspector-polarization');
+let polarizationHintSeen = false; // Only for this page load.
+
+function isPolarizationOptic(tag) {
+    return ['polarizer', 'waveplate', 'faraday'].includes(tag?.type)
+        || (tag?.type === 'beamSplitter' && tag.props.polarizing);
+}
+
+function suggestPolarization() {
+    if (polarizationHintSeen || params.showPolarization) return;
+    polarizationHintSeen = true;
+    polarizationButton.classList.add('show-hint');
+    setTimeout(() => polarizationButton.classList.remove('show-hint'), 4500);
+}
+
 function syncViewToggles() {
     grid.visible = params.showGrid;
     axes.visible = params.originAxes === 'followGrid' ? params.showGrid : params.originAxes === 'show';
     pol.setVisible(polGroup, params.showPolarization);
+    const tag = tcontrols.object?.userData.element;
+    const polarizationOptic = isPolarizationOptic(tag);
+    polarizationSwitch.parentElement.hidden = tag?.type !== 'source' && !polarizationOptic;
+    polarizationSwitch.checked = params.showPolarization;
+    if (params.showPolarization || !polarizationOptic) polarizationButton.classList.remove('show-hint');
     for (const key of ['showGrid', 'showLabels', 'showPolarization']) Shell.setViewToggle(key, params[key]);
 }
 
@@ -480,7 +500,12 @@ const beamWidthScaleController = live(fDisplay.add(params, "beamWidthScale", 0.0
 beamWidthScaleController.title('Visual magnification of the drawn beam width. Does not change the physics.');
 const mixBeamColorsController = fDisplay.add(params, 'mixBeamColors').name('Blend overlapping beams').onChange(doRecompute);
 mixBeamColorsController.title('Show soft Gaussian profiles and add overlapping colors in 3D. Bright regions can saturate. Detector readings stay the same.');
-fDisplay.add(params, 'showPolarization').name('Polarization markers').onChange(() => { syncViewToggles(); doRecompute(); });
+const polarizationDisplay = fDisplay.add(params, 'showPolarization').name('Polarization arrows').onChange(() => {
+    polarizationHintSeen = true;
+    syncViewToggles();
+    doRecompute();
+});
+polarizationSwitch.addEventListener('change', () => polarizationDisplay.setValue(polarizationSwitch.checked));
 fDisplay.add(params, 'showGrid').name('Grid').onChange(syncViewToggles);
 fDisplay.add(params, 'originAxes', { Show: 'show', Hide: 'hide', 'Follow grid': 'followGrid' })
     .name('Origin axes').onChange(syncViewToggles);
@@ -601,12 +626,14 @@ function spawnAt(type, pos, dropRay = null) {
     // This ensures it is added to the 'selected' Set so Backspace/Delete works immediately.
     if (newObject) {
         _toggleSelection(newObject, false); // false = clear previous selection
+        if (isPolarizationOptic(newObject.userData.element)) suggestPolarization();
     }
 }
 
 // --- Drop target (drag start, touch and click are handled by ui-shell.js) ---
-renderer.domElement.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
-renderer.domElement.addEventListener('drop', e => {
+// A component can be dropped over either the canvas or a selection handle.
+app.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+app.addEventListener('drop', e => {
     e.preventDefault();
     const type = e.dataTransfer.getData('text/plain');
     if (type) dropComponent(type, e.clientX, e.clientY);
@@ -669,120 +696,78 @@ let lastClicked = null;              // for focus when needed
 const multiPivot = new THREE.Object3D(); // invisible gizmo pivot
 scene.add(multiPivot);
 
-function isRulerPointObject(obj) {
-    return !!obj?.userData?.isRulerPoint;
-}
-
-function applySelectionScale(obj, scaleVec) {
-    if (!obj || !scaleVec) return;
-    if (isRulerPointObject(obj)) {
-        obj.scale.set(1, 1, 1);
-        return;
-    }
-    obj.scale.set(scaleVec.x, scaleVec.y, 2);
-    GizmoUI.correctLabelScale(obj, params.labelFontSize);
-}
-
-function resetSelectionScale(obj) {
-    if (!obj) return;
-    if (isRulerPointObject(obj)) {
-        obj.scale.set(1, 1, 1);
-        return;
-    }
-    obj.scale.set(2, 2, 2);
-    GizmoUI.correctLabelScale(obj, params.labelFontSize);
-}
-
-// === Apply transforms from bottom HUD inputs to single or multi-selection ===
-function applyDirectFromUI(op) {
-    const gizObj = GizmoUI.tcontrols.main.object;
-    if (!gizObj) return;
-
-    const isMulti = (typeof selected !== 'undefined') && (selected.size > 1) && (gizObj === multiPivot);
-
-    // Helper: decompose/move all selected by world-space delta
-    const applyDeltaToSelection = (oldPivotWorld, newPivotWorld) => {
-        const delta = new THREE.Matrix4().multiplyMatrices(newPivotWorld.clone(), oldPivotWorld.clone().invert());
-        const tmp = new THREE.Matrix4(), local = new THREE.Matrix4();
-        const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
-
-        for (const obj of selected) {
-            const startWorld = obj.matrixWorld.clone();
-            const newWorld = tmp.multiplyMatrices(delta, startWorld);
-            const parentInv = obj.parent.matrixWorld.clone().invert();
-            local.multiplyMatrices(parentInv, newWorld);
-            local.decompose(pos, quat, scl);
-            obj.position.copy(pos);
-            obj.quaternion.copy(quat);
-            applySelectionScale(obj, scl);
-        }
-        doRecompute();
-        refreshAfterRecompute();
-        if (op.record !== false) State.pushHistory(); // steppers record once, on release
-        refreshSelectedUI();
+// Both numeric edits and pointer drags use the same selection transform.
+// Always measure a group drag from the original pose, not the last pointer event.
+function captureSelection(target) {
+    if (target !== multiPivot) return null;
+    target.updateWorldMatrix(true, false);
+    return {
+        inverse: target.matrixWorld.clone().invert(),
+        scale: target.scale.clone(),
+        entries: [...selected].map(obj => {
+            obj.updateWorldMatrix(true, false);
+            return { obj, world: obj.matrixWorld.clone(), scale: obj.scale.clone() };
+        })
     };
+}
 
-    if (!isMulti) {
-        // ---- Single selection: behave as before ----
-        if (op.kind === 'translate') {
-            gizObj.position[op.axis] = op.value;
-        } else if (op.kind === 'rotate') {
-            const e = new THREE.Euler().setFromQuaternion(gizObj.quaternion, 'YXZ');
-            if (op.axis === 'yaw') e.y = THREE.MathUtils.degToRad(op.value);
-            if (op.axis === 'tilt') e.x = THREE.MathUtils.degToRad(op.value);
-            gizObj.setRotationFromEuler(e);
-        } else if (op.kind === 'scale') {
-            if (isRulerPointObject(gizObj)) {
-                gizObj.scale.setScalar(1);
-            } else {
-                if (op.axis === 'x') gizObj.scale.x = op.value;
-                if (op.axis === 'y') gizObj.scale.y = op.value;
-                GizmoUI.correctLabelScale(gizObj, params.labelFontSize);
-            }
-        } else if (op.kind === 'scaleReset') {
-            resetSelectionScale(gizObj);
-        }
-
-        if (op.kind === 'scale' || op.kind === 'scaleReset') {
-            const tag = gizObj.userData?.element;
-            if (tag?.type === 'mirror') {
-                if (!tag.props.flat && Number.isFinite(tag.props.R)) {
-                    clampMirrorSizeToR(gizObj, tag.props.R);
-                }
-                refreshMirrorVisual(tag);
-            }
-            if (tag?.type === 'thickLens') {
-                clampThickLensSizeToR(gizObj, ...lensRadii(tag));
-                refreshThickLensVisual(tag);
-            }
-        }
-
-        doRecompute(); refreshAfterRecompute();
-        if (op.record !== false) State.pushHistory(); // steppers record once, on release
-        refreshSelectedUI();
-        return;
+function updateResizedElement(obj) {
+    const tag = obj.userData.element;
+    if (tag?.type === 'mirror') {
+        if (!tag.props.flat && Number.isFinite(tag.props.R)) clampMirrorSizeToR(obj, tag.props.R);
+        refreshMirrorVisual(tag);
+    } else if (tag?.type === 'thickLens') {
+        clampThickLensSizeToR(obj, ...lensRadii(tag));
+        refreshThickLensVisual(tag);
     }
+    GizmoUI.correctLabelScale(obj, params.labelFontSize);
+}
 
-    // ---- Multi selection: pivot-delta math ----
-    const oldPivotWorld = multiPivot.matrixWorld.clone();
+function applySelectionTransform(target, mode, start) {
+    target.updateWorldMatrix(true, false);
+    if (start) {
+        const delta = new THREE.Matrix4().multiplyMatrices(target.matrixWorld, start.inverse);
+        const local = new THREE.Matrix4();
+        const unusedScale = new THREE.Vector3();
+        for (const { obj, world, scale } of start.entries) {
+            local.copy(obj.parent.matrixWorld).invert().multiply(delta).multiply(world);
+            obj.position.setFromMatrixPosition(local);
+            if (mode === 'rotate') local.decompose(obj.position, obj.quaternion, unusedScale);
+            if (mode === 'scale' && !obj.userData.isRulerPoint) {
+                // Change each optic's local aperture without shearing tilted surfaces.
+                obj.scale.x = scale.x * target.scale.x / start.scale.x;
+                obj.scale.y = scale.y * target.scale.y / start.scale.y;
+                updateResizedElement(obj);
+            }
+            if (obj.userData.isRulerPoint) Ruler.updateRuler();
+        }
+    } else if (target.userData.isRulerPoint) {
+        Ruler.updateRuler();
+    } else if (mode === 'scale') {
+        updateResizedElement(target);
+    }
+    syncGizmoInputs(target);
+    doRecompute();
+    refreshAfterRecompute();
+}
 
+function applyDirectFromUI(op) {
+    const target = tcontrols.object;
+    if (!target) return;
+    const start = captureSelection(target);
     if (op.kind === 'translate') {
-        multiPivot.position[op.axis] = op.value;
+        target.position[op.axis] = op.value;
     } else if (op.kind === 'rotate') {
-        const e = new THREE.Euler().setFromQuaternion(multiPivot.quaternion, 'YXZ');
-        if (op.axis === 'yaw') e.y = THREE.MathUtils.degToRad(op.value);
-        if (op.axis === 'tilt') e.x = THREE.MathUtils.degToRad(op.value);
-        multiPivot.setRotationFromEuler(e);
+        const angle = new THREE.Euler().setFromQuaternion(target.quaternion, 'YXZ');
+        angle[op.axis === 'yaw' ? 'y' : 'x'] = THREE.MathUtils.degToRad(op.value);
+        target.setRotationFromEuler(angle);
     } else if (op.kind === 'scale') {
-        if (op.axis === 'x') multiPivot.scale.x = op.value;
-        if (op.axis === 'y') multiPivot.scale.y = op.value;
+        target.scale[op.axis] = op.value;
     } else if (op.kind === 'scaleReset') {
-        multiPivot.scale.set(2,2,2);
+        target.scale.x = target.scale.y = start ? 1 : 2;
     }
-
-    multiPivot.updateMatrixWorld(true);
-    const newPivotWorld = multiPivot.matrixWorld.clone();
-    applyDeltaToSelection(oldPivotWorld, newPivotWorld);
+    applySelectionTransform(target, op.kind === 'scaleReset' ? 'scale' : op.kind, start);
+    if (op.record !== false) State.pushHistory();
 }
 
 function _selectionMeshes(obj) {
@@ -860,7 +845,6 @@ function addElement(el, pos, { recordHistory = true, dropRay = null } = {}) {
     el.mesh.scale.set(2, 2, 2);
     if (pos) {
         el.mesh.position.copy(pos);
-        // clampToPlaneXZ(el.mesh); // allow y-positioning
     } else if (el.mesh.position.lengthSq() === 0) {
         const k = elements.length;
         el.mesh.position.set((k % 3 - 1) * 0.006, 0, -0.01 + 0.009 * k);
@@ -989,8 +973,9 @@ renderer.domElement.addEventListener('pointermove', e => {
     if ((dx * dx + dy * dy) > _dragPX_THRESH2) _viewDragging = true;
 });
 renderer.domElement.addEventListener('pointerup', e => {
+  if (!_ptrDown.active) return;
   const wasDragging = _viewDragging; _ptrDown.active = false; _viewDragging = false;
-  if (GizmoUI.isGizmoPointerDown() || _ugiDrag || wasDragging) { setTimeout(refreshSelectedUI, 0); return; }
+  if (_ugiDrag || wasDragging) { setTimeout(refreshSelectedUI, 0); return; }
 
   const [hit] = _raycasterFromEvent(e).intersectObjects(selectable.flatMap(_selectionMeshes), false);
   const additive = e.ctrlKey || e.metaKey;  // Ctrl on Win/Linux, ⌘ on macOS
@@ -1002,127 +987,17 @@ renderer.domElement.addEventListener('pointerup', e => {
   }
   setTimeout(refreshSelectedUI, 0);
 });
-
-// === Multi-transform application ===
-// On gizmo drag, compute delta from start and apply to every selected object
-let _multiStart = null;
-
-function _captureStartState(ctrl) {
-  if (selected.size <= 1) { _multiStart = null; return; }
-  // Capture starting world matrices
-  _multiStart = {
-    gizmoStart: ctrl.object.matrixWorld.clone(),
-    entries: [...selected].map(o => ({
-      obj: o,
-      parent: o.parent,
-      worldStart: o.matrixWorld.clone()
-    }))
-  };
-}
-
-function _applyDelta(ctrl) {
-  if (!_multiStart || selected.size <= 1) return;
-
-  // Delta = currentGizmo * inverse(startGizmo)
-  const gizmoNow = ctrl.object.matrixWorld.clone();
-  const gizmoInv = _multiStart.gizmoStart.clone().invert();
-  const delta = gizmoNow.multiply(gizmoInv); // world-space delta
-
-  const tmp = new THREE.Matrix4(), local = new THREE.Matrix4();
-  const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
-
-    for (const ent of _multiStart.entries) {
-    // newWorld = delta * startWorld
-    const newWorld = tmp.multiplyMatrices(delta, ent.worldStart);
-    // Convert world matrix to local under current parent
-    const parentInv = ent.parent.matrixWorld.clone().invert();
-    local.multiplyMatrices(parentInv, newWorld);
-    local.decompose(pos, quat, scl);
-    ent.obj.position.copy(pos);
-    ent.obj.quaternion.copy(quat);
-    if (ctrl.mode === 'scale') {
-      applySelectionScale(ent.obj, scl);
-    } else {
-      ent.obj.scale.copy(scl);
-    }
-  }
-  // Keep recomputation/UI in sync (full inspector refresh is debounced)
-  syncGizmoInputs();
-  doRecompute();
-  refreshAfterRecompute();
-}
-
-Object.values(GizmoUI.tcontrols).forEach(ctrl => {
-  ctrl.addEventListener('mouseDown', () => {
-    _captureStartState(ctrl);
-    refreshSelectedUI(); // (existing)
-  });
-
-  ctrl.addEventListener('change', () => {
-  if (!ctrl.object) return;
-  if (ctrl.object) {
-
-      if (selected.size > 1 && ctrl.object === multiPivot) {
-
-        _applyDelta(ctrl);
-
-      } else {
-
-        // (existing single-object behavior)
-
-        if (ctrl.object.userData?.isRulerPoint) {
-          ctrl.object.scale.set(1, 1, 1);
-
-          Ruler.updateRuler();
-
-        } else {
-
-          // clampToPlaneXZ(ctrl.object); // allow y-movement
-
-          if (ctrl.mode === 'scale') {
-
-            ctrl.object.scale.z = 2;
-
-            GizmoUI.correctLabelScale(ctrl.object, params.labelFontSize);
-
-          }}}}
-  if (ctrl.mode === 'scale') {
-    applySelectionScale(ctrl.object, ctrl.object.scale);
-
-    const tag = ctrl.object.userData?.element;
-    if (tag?.type === 'mirror') {
-      if (!tag.props.flat && Number.isFinite(tag.props.R)) {
-        clampMirrorSizeToR(ctrl.object, tag.props.R);
-      }
-      // rebuild from *current* world size every time we scale
-      refreshMirrorVisual(tag);
-    }
-    if (tag?.type === 'thickLens') {
-      clampThickLensSizeToR(ctrl.object, ...lensRadii(tag));
-      refreshThickLensVisual(tag);
-    }
-  }
-  syncGizmoInputs();
-  doRecompute();
-  refreshAfterRecompute();
-});
-
-
-  ctrl.addEventListener('mouseUp', () => {
-    if (ctrl.object?.userData?.isRulerPoint) Ruler.updateRuler();
-    refreshSelectedUI();
-    refreshAfterRecompute();
-    State.pushHistory();
-    _multiStart = null;
-  });
-});
-
+renderer.domElement.addEventListener('pointercancel', () => { _ptrDown.active = false; });
 
 // Text-entry fields keep their keys; sliders, switches and buttons do not block shortcuts.
 const TEXT_ENTRY = 'textarea, select, input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"])';
 window.addEventListener('keydown', e => {
   const target = e.target;
   if (target instanceof HTMLElement && (target.isContentEditable || target.closest(TEXT_ENTRY))) return;
+  if (tcontrols.dragging) {
+    if (e.key === 'Escape') { e.preventDefault(); tcontrols.cancel(); }
+    return;
+  }
 
   // Modal dialogs own the keyboard (the shortcuts sheet also closes with "?").
   const openDialog = document.querySelector('dialog[open]');
@@ -1466,9 +1341,10 @@ function syncGizmoInputs(selObj = tcontrols.object) {
     set('gizmo-pos-y', selObj.position.y * 1000);
     set('gizmo-pos-z', selObj.position.z * 1000);
 
-    selObj.rotation.order = 'YXZ';
-    set('gizmo-rot-yaw', THREE.MathUtils.radToDeg(selObj.rotation.y), 3);
-    set('gizmo-rot-tilt', THREE.MathUtils.radToDeg(selObj.rotation.x), 3);
+    // Changing rotation.order on the object would reinterpret its existing angles.
+    const angles = new THREE.Euler().setFromQuaternion(selObj.quaternion, 'YXZ');
+    set('gizmo-rot-yaw', THREE.MathUtils.radToDeg(angles.y), 3);
+    set('gizmo-rot-tilt', THREE.MathUtils.radToDeg(angles.x), 3);
 
     const baseWidth = selObj.geometry?.parameters?.width;
     const baseHeight = selObj.geometry?.parameters?.height;
@@ -1832,6 +1708,7 @@ function renderOutput(info, tag) {
     const isMeter = tag?.type === 'multimeter';
     if (isMeter) updateSelectedPlot = renderDetectorPlot(insp, tag, info);
     const section = insp.addFolder(isMeter ? 'Detector reading' : 'Output beam');
+    if (info.polarizerPort) section.badge(info.polarizerPort);
     if (info.branchLimitReached) section.addNote('Branch limit reached. This reading may be incomplete.');
     const multiple = isMeter && info.contributions > 1;
     if (multiple) {
@@ -2285,6 +2162,9 @@ function renderElementInspector(selObj) {
                 if (e.ugi && e.ugi.setAngle) e.ugi.setAngle(Number(v));
                 doRecompute();
             });
+        live(elFolder.add(e.props, 'reflectRejected').name('Show reflected beam'), doRecompute)
+            .hint('Switch off to absorb the rejected light.')
+            .title('At normal incidence the reflection retraces the incoming beam. Tilt the polarizer to separate the two paths.');
     }
     if (type === "waveplate" && e) {
         ui.axis_deg = e.props.axisDeg;
@@ -2356,6 +2236,7 @@ function renderElementInspector(selObj) {
 
         polCtrl.onChange(v => {
             e.props.polarizing = !!v;
+            if (v) suggestPolarization();
             updateElementLabel(e); GizmoUI.correctLabelScale(e.mesh, params.labelFontSize);
             ui._bsRController.disable(!!v);
             transmitCtrl.disable(!v);
@@ -2503,7 +2384,7 @@ const mirrorEl = addElement(makeMirror({ flat: true, refl: 1.0 }), new THREE.Vec
 mirrorEl.mesh.rotation.y = Math.PI / 4;
 const source = Sources.addSource({ position: new THREE.Vector3(0, 0, 0) });
 source.props.wavelength_nm = 530;
-source.props.waist_w0_um = 200;
+source.props.waist_w0_um = 1000;
 Sources.syncSourceW0ZR(source);
 _replaceSelection([source.group]);
 
@@ -2515,9 +2396,10 @@ State.resetHistory(); // the demo scene is the undo baseline
 const clock = new THREE.Clock();
 function animate() {
     pol.animate(polGroup, clock.getElapsedTime());
-    orbit.update();
+    if (!tcontrols.dragging) orbit.update();
     updateGridEmphasis();
     renderer.render(scene, camera);
+    tcontrols.update();
     requestAnimationFrame(animate);
 }
 animate();
